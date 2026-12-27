@@ -1,6 +1,5 @@
 // luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
-// Hooks luaL_loadbuffer / luaL_loadbufferx (capture lua_State)
-// and lua_pcall (run queued eval on the game's Lua thread).
+// Hooks luaL_loadbuffer/luaL_loadbufferx and lua_pcall/lua_pcallk.
 // Serves POST /v1.0/lua and GET /status on 127.0.0.1:8765.
 
 #include <dlfcn.h>
@@ -9,10 +8,12 @@
 #include <mach-o/loader.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <string>
 #include <mutex>
 #include <thread>
@@ -27,6 +28,7 @@ using lua_State = void;
 typedef int  (*luaL_loadbuffer_t)(lua_State*, const char*, size_t, const char*);
 typedef int  (*luaL_loadbufferx_t)(lua_State*, const char*, size_t, const char*, const char*);
 typedef int  (*lua_pcall_t)(lua_State*, int, int, int);
+typedef int  (*lua_pcallk_t)(lua_State*, int, int, int, intptr_t, void*);
 typedef const char* (*lua_tolstring_t)(lua_State*, int, size_t*);
 typedef void (*lua_settop_t)(lua_State*, int);
 typedef int  (*lua_gettop_t)(lua_State*);
@@ -35,6 +37,7 @@ static lua_State*          g_L            = nullptr;
 static luaL_loadbuffer_t   orig_load      = nullptr;
 static luaL_loadbufferx_t  orig_loadx     = nullptr;
 static lua_pcall_t         orig_pcall     = nullptr;
+static lua_pcallk_t        orig_pcallk    = nullptr;
 static lua_tolstring_t     real_tolstring = nullptr;
 static lua_settop_t        real_settop    = nullptr;
 static lua_gettop_t        real_gettop    = nullptr;
@@ -164,6 +167,12 @@ static int hook_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
     run_pending_eval(L);
     return orig_pcall(L, nargs, nresults, errfunc);
 }
+static int hook_pcallk(lua_State* L, int nargs, int nresults, int errfunc,
+                       intptr_t ctx, void* k) {
+    if (!g_L) { std::lock_guard<std::mutex> lk(g_mu); if (!g_L) g_L = L; }
+    run_pending_eval(L);
+    return orig_pcallk(L, nargs, nresults, errfunc, ctx, k);
+}
 
 static std::string unescape_json_string(const std::string& in, size_t pos) {
     std::string out;
@@ -254,11 +263,12 @@ static void handle_client(int fd) {
         char sbuf[256];
         snprintf(sbuf, sizeof sbuf,
             "{\"luaState\":%s,\"loadbuffer\":\"%p\",\"loadbufferx\":\"%p\","
-            "\"pcall\":\"%p\",\"tolstring\":\"%p\",\"settop\":\"%p\",\"gettop\":\"%p\"}",
+            "\"pcall\":\"%p\",\"pcallk\":\"%p\",\"tolstring\":\"%p\","
+            "\"settop\":\"%p\",\"gettop\":\"%p\"}",
             g_L ? "true" : "false",
             (void*)orig_load, (void*)orig_loadx,
-            (void*)orig_pcall, (void*)real_tolstring,
-            (void*)real_settop, (void*)real_gettop);
+            (void*)orig_pcall, (void*)orig_pcallk,
+            (void*)real_tolstring, (void*)real_settop, (void*)real_gettop);
         reply(fd, 200, sbuf);
         close(fd); return;
     }
@@ -319,11 +329,13 @@ static void luahost_init() {
 
     void* load  = resolve_sym("luaL_loadbuffer");
     void* loadx = resolve_sym("luaL_loadbufferx");
-    void* pcall_addr = resolve_sym("lua_pcall");
+    void* pcall = resolve_sym("lua_pcall");
+    void* pcallk = resolve_sym("lua_pcallk");
 
-    if (load)       DobbyHook(load,  (void*)hook_loadbuffer,  (void**)&orig_load);
-    if (loadx)      DobbyHook(loadx, (void*)hook_loadbufferx, (void**)&orig_loadx);
-    if (pcall_addr) DobbyHook(pcall_addr, (void*)hook_pcall,  (void**)&orig_pcall);
+    if (load)   DobbyHook(load,  (void*)hook_loadbuffer,  (void**)&orig_load);
+    if (loadx)  DobbyHook(loadx, (void*)hook_loadbufferx, (void**)&orig_loadx);
+    if (pcall)  DobbyHook(pcall, (void*)hook_pcall,       (void**)&orig_pcall);
+    if (pcallk) DobbyHook(pcallk,(void*)hook_pcallk,      (void**)&orig_pcallk);
 
     std::thread(server_thread).detach();
 }
