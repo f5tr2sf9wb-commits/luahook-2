@@ -5,42 +5,62 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build git curl unzip lld llvm
+
+      - name: Fetch iOS SDK
+        run: |
+          curl -L -o sdk.zip https://github.com/xybp888/iOS-SDKs/archive/refs/heads/master.zip
+          unzip -q sdk.zip
+          SDK=$(find iOS-SDKs-master -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | sort | tail -n 1)
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          ls "$SDK" | head
+
       - name: Build Dobby for iOS
         run: |
-          set -euo pipefail
-          git clone --depth 1 https://github.com/jmpews/Dobby.git dobby
+          set -e
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git dobby
           printf 'set(CMAKE_SYSTEM_PROCESSOR "arm64")\n' | cat - dobby/cmake/build_environment_check.cmake > dobby/cmake/tmp.cmake
           mv dobby/cmake/tmp.cmake dobby/cmake/build_environment_check.cmake
           cd dobby
-          cmake -B build -G Xcode \
+          cmake -B build -G "Unix Makefiles" \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_SYSROOT="$SDK" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-target arm64-apple-ios12.0" \
+            -DCMAKE_CXX_FLAGS="-target arm64-apple-ios12.0" \
+            -DCMAKE_AR=llvm-ar \
+            -DCMAKE_RANLIB=llvm-ranlib \
             -DDOBBY_BUILD_EXAMPLE=OFF \
             -DDOBBY_BUILD_TEST=OFF
-          cmake --build build --config Release -- -sdk iphoneos ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
+          cmake --build build -j4
           find build -type f -name '*.a'
 
-      - name: Build luahook.dylib
+      - name: Link luahook.dylib
         run: |
-          set -euo pipefail
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          set -e
           DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1)
           echo "Dobby: $DOBBY_LIB"
           test -n "$DOBBY_LIB"
-          clang++ -std=c++17 -pthread -target arm64-apple-ios12.0 -stdlib=libc++ -O2 -dynamiclib \
+          clang++ -std=c++17 -target arm64-apple-ios12.0 -stdlib=libc++ -O2 -dynamiclib \
             -isysroot "$SDK" \
+            -fuse-ld=lld \
+            -Wl,-platform_version,ios,12.0,12.0 \
+            -Wl,-undefined,dynamic_lookup \
             -I dobby/include -I dobby/Source -I dobby/builtin-plugin \
             luahook.cpp "$DOBBY_LIB" \
             -o luahook.dylib
-          codesign --force --sign - luahook.dylib
           file luahook.dylib
           ls -la luahook.dylib
 
