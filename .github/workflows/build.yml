@@ -1,0 +1,42 @@
+name: build-luahook
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Dobby for iOS
+        run: |
+          git clone --depth 1 https://github.com/jmpews/Dobby.git dobby
+          cd dobby
+          cmake -B build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DDOBBY_BUILD_EXAMPLE=OFF \
+            -DDOBBY_BUILD_TEST=OFF
+          cmake --build build --config Release -j
+          find build -name '*.a'
+
+      - name: Build luahook.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          DOBBY_LIB=$(find dobby/build -name 'libdobby.a' -o -name 'libDobby.a' | head -1)
+          echo "Dobby lib: $DOBBY_LIB"
+          clang++ -target arm64-apple-ios12.0 -stdlib=libc++ -O2 -dynamiclib \
+            -isysroot "$SDK" \
+            -I dobby -I dobby/include -I dobby/builtin-plugin \
+            luahook.cpp "$DOBBY_LIB" \
+            -o luahook.dylib -framework Foundation
+          ls -la luahook.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luahook
+          path: luahook.dylib
