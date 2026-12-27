@@ -11,6 +11,7 @@ jobs:
 
       - name: Build Dobby for iOS
         run: |
+          set -x
           git clone --depth 1 https://github.com/jmpews/Dobby.git dobby
           cd dobby
           cmake -B build \
@@ -22,21 +23,26 @@ jobs:
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
             -DDOBBY_BUILD_EXAMPLE=OFF \
             -DDOBBY_BUILD_TEST=OFF
-          cmake --build build --config Release -j4
-          find build -name '*.a'
+          cmake --build build -j4
+          find build -type f -name '*.a'
 
       - name: Build luahook.dylib
         run: |
+          set -x
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          DOBBY_LIB=$(find dobby/build -name '*.a' | head -1)
-          echo "Dobby lib: $DOBBY_LIB"
+          echo "SDK: $SDK"
+          DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1)
+          echo "Dobby lib: [$DOBBY_LIB]"
           if [ -z "$DOBBY_LIB" ]; then
-            echo "ERROR: no Dobby .a found"; exit 1
+            echo "ERROR: no Dobby .a found"
+            find dobby/build -type f | head -50
+            exit 1
           fi
           clang++ -target arm64-apple-ios12.0 -stdlib=libc++ -O2 -dynamiclib \
             -isysroot "$SDK" \
             luahook.cpp "$DOBBY_LIB" \
             -o luahook.dylib
+          file luahook.dylib
           ls -la luahook.dylib
 
       - uses: actions/upload-artifact@v4
