@@ -1,7 +1,7 @@
 // luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
-// Hooks luaL_loadbuffer/luaL_loadbufferx (capture lua_State)
-// and lua_pcall (run queued eval on the game's own thread).
-// Exposes POST /v1.0/lua and GET /status on 127.0.0.1:8765.
+// Hooks luaL_loadbuffer / luaL_loadbufferx (capture lua_State)
+// and lua_pcall (run queued eval on the game's Lua thread).
+// Serves POST /v1.0/lua and GET /status on 127.0.0.1:8765.
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -31,13 +31,13 @@ typedef const char* (*lua_tolstring_t)(lua_State*, int, size_t*);
 typedef void (*lua_settop_t)(lua_State*, int);
 typedef int  (*lua_gettop_t)(lua_State*);
 
-static lua_State*          g_L           = nullptr;
-static luaL_loadbuffer_t   orig_load     = nullptr;
-static luaL_loadbufferx_t  orig_loadx    = nullptr;
-static lua_pcall_t         orig_pcall    = nullptr;
+static lua_State*          g_L            = nullptr;
+static luaL_loadbuffer_t   orig_load      = nullptr;
+static luaL_loadbufferx_t  orig_loadx     = nullptr;
+static lua_pcall_t         orig_pcall     = nullptr;
 static lua_tolstring_t     real_tolstring = nullptr;
-static lua_settop_t        real_settop   = nullptr;
-static lua_gettop_t        real_gettop   = nullptr;
+static lua_settop_t        real_settop    = nullptr;
+static lua_gettop_t        real_gettop    = nullptr;
 
 static std::mutex          g_mu;
 static std::mutex          g_queue_mu;
@@ -46,7 +46,6 @@ static std::queue<std::string> g_queue;
 static std::string         g_last_result;
 static std::atomic<bool>   g_in_eval{false};
 
-// ---- JSON escape ----
 static std::string jesc(const char* s) {
     std::string o = "\"";
     if (!s) { o += "\""; return o; }
@@ -69,7 +68,13 @@ static std::string jesc(const char* s) {
     return o;
 }
 
-// ---- Mach-O symbol scan ----
+static void ascii_lower(std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') s[i] = (char)(c - 'A' + 'a');
+    }
+}
+
 static void* find_symbol_macho(const char* name) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -103,13 +108,12 @@ static void* find_symbol_macho(const char* name) {
     return nullptr;
 }
 
-static void* resolve(const char* name) {
+static void* resolve_sym(const char* name) {
     void* p = dlsym(RTLD_DEFAULT, name);
     if (p) return p;
     return find_symbol_macho(name);
 }
 
-// ---- run pending eval on current Lua thread ----
 static void run_pending_eval(lua_State* L) {
     if (g_in_eval.exchange(true)) return;
     if (!L || !orig_load || !orig_pcall || !real_tolstring || !real_settop || !real_gettop) {
@@ -147,7 +151,6 @@ static void run_pending_eval(lua_State* L) {
     g_in_eval = false;
 }
 
-// ---- hooks ----
 static int hook_loadbuffer(lua_State* L, const char* b, size_t n, const char* name) {
     if (!g_L) { std::lock_guard<std::mutex> lk(g_mu); if (!g_L) g_L = L; }
     return orig_load(L, b, n, name);
@@ -162,7 +165,6 @@ static int hook_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
     return orig_pcall(L, nargs, nresults, errfunc);
 }
 
-// ---- JSON body: extract "code" ----
 static std::string unescape_json_string(const std::string& in, size_t pos) {
     std::string out;
     for (size_t i = pos; i < in.size(); ++i) {
@@ -198,7 +200,6 @@ static std::string extract_code(const std::string& body) {
     return unescape_json_string(body, p + 1);
 }
 
-// ---- HTTP ----
 static void reply(int fd, int code, const std::string& body) {
     std::string r =
         "HTTP/1.1 " + std::to_string(code) + " OK\r\n"
@@ -226,7 +227,7 @@ static void handle_client(int fd) {
 
     size_t cl = 0;
     std::string hl = headers;
-    for (char& c : hl) c = (char)tolower((unsigned char)c);
+    ascii_lower(hl);
     size_t cp = hl.find("content-length:");
     if (cp != std::string::npos) cl = (size_t)atoll(hl.c_str() + cp + 15);
     while (body.size() < cl) {
@@ -312,13 +313,13 @@ static void server_thread() {
 
 __attribute__((constructor))
 static void luahost_init() {
-    real_tolstring = (lua_tolstring_t)resolve("lua_tolstring");
-    real_settop    = (lua_settop_t)resolve("lua_settop");
-    real_gettop    = (lua_gettop_t)resolve("lua_gettop");
+    real_tolstring = (lua_tolstring_t)resolve_sym("lua_tolstring");
+    real_settop    = (lua_settop_t)resolve_sym("lua_settop");
+    real_gettop    = (lua_gettop_t)resolve_sym("lua_gettop");
 
-    void* load  = resolve("luaL_loadbuffer");
-    void* loadx = resolve("luaL_loadbufferx");
-    void* pcall_addr = resolve("lua_pcall");
+    void* load  = resolve_sym("luaL_loadbuffer");
+    void* loadx = resolve_sym("luaL_loadbufferx");
+    void* pcall_addr = resolve_sym("lua_pcall");
 
     if (load)       DobbyHook(load,  (void*)hook_loadbuffer,  (void**)&orig_load);
     if (loadx)      DobbyHook(loadx, (void*)hook_loadbufferx, (void**)&orig_loadx);
