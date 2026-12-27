@@ -11,31 +11,28 @@ jobs:
 
       - name: Build Dobby for iOS
         run: |
-          set -x
+          set -e
           git clone --depth 1 https://github.com/jmpews/Dobby.git dobby
           cd dobby
-          cmake -B build \
+          cmake -B build -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-            -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
             -DDOBBY_BUILD_EXAMPLE=OFF \
             -DDOBBY_BUILD_TEST=OFF
-          cmake --build build -j4
-          find build -type f -name '*.a'
+          cmake --build build --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+          find build -name '*.a'
 
       - name: Build luahook.dylib
         run: |
-          set -x
+          set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK: $SDK"
-          DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1)
-          echo "Dobby lib: [$DOBBY_LIB]"
+          DOBBY_LIB=$(find dobby/build -name 'libdobby.a' -o -name 'libDobby.a' | head -n 1)
+          echo "Dobby lib: $DOBBY_LIB"
           if [ -z "$DOBBY_LIB" ]; then
-            echo "ERROR: no Dobby .a found"
-            find dobby/build -type f | head -50
+            echo "Dobby lib not found"
+            find dobby/build -type f | head -n 50
             exit 1
           fi
           clang++ -target arm64-apple-ios12.0 -stdlib=libc++ -O2 -dynamiclib \
@@ -43,7 +40,6 @@ jobs:
             luahook.cpp "$DOBBY_LIB" \
             -o luahook.dylib
           file luahook.dylib
-          ls -la luahook.dylib
 
       - uses: actions/upload-artifact@v4
         with:
