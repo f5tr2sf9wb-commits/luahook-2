@@ -18,86 +18,44 @@ jobs:
       - name: Fetch iOS SDK
         run: |
           set -euo pipefail
-          rm -rf sdks.zip sdks-master xybp.zip xybp ios-sdk-extract
-
-          try_theos() {
-            echo "[try] theos/sdks"
-            curl -fsSL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip || return 1
-            unzip -q sdks.zip || return 1
-            local f
-            f=$(find sdks-master -maxdepth 1 -type d -name 'iPhoneOS*.sdk' 2>/dev/null | sort -V | tail -n 1 || true)
-            [ -n "$f" ] && [ -f "$f/SDKSettings.plist" ] || return 1
-            echo "$f"
-          }
-
-          try_xybp() {
-            echo "[try] xybp888/iOS-SDKs"
-            curl -fsSL -o xybp.zip https://github.com/xybp888/iOS-SDKs/archive/refs/heads/main.zip || return 1
-            unzip -q xybp.zip -d xybp || return 1
-            local zf
-            zf=$(find xybp -type f -name 'iPhoneOS*.sdk.zip' 2>/dev/null | sort -V | tail -n 1 || true)
-            [ -n "$zf" ] || return 1
-            unzip -q "$zf" -d ios-sdk-extract || return 1
-            local f
-            f=$(find ios-sdk-extract -maxdepth 2 -type d -name 'iPhoneOS*.sdk' 2>/dev/null | sort -V | tail -n 1 || true)
-            [ -n "$f" ] && [ -f "$f/SDKSettings.plist" ] || return 1
-            echo "$f"
-          }
-
-          SDK_REL=""
-          if SDK_REL=$(try_theos) && [ -n "$SDK_REL" ]; then
-            echo "theos SDK: $SDK_REL"
-          elif SDK_REL=$(try_xybp) && [ -n "$SDK_REL" ]; then
-            echo "xybp SDK: $SDK_REL"
-          else
-            echo "ERROR: no SDK found in either repo"
-            exit 1
-          fi
-
+          rm -rf sdks.zip sdks-master
+          curl -fsSL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q sdks.zip
+          SDK_REL=$(find sdks-master -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | sort -V | tail -n 1)
+          test -n "$SDK_REL"
+          test -f "$SDK_REL/SDKSettings.plist"
           SDK=$(cd "$SDK_REL" && pwd)
-          echo "SDK absolute: $SDK"
-          test -f "$SDK/SDKSettings.plist"
-          ls -la "$SDK" | head -20
+          echo "SDK=$SDK"
+          ls -la "$SDK" | head -15
           echo "SDK=$SDK" >> "$GITHUB_ENV"
 
       - name: Build Dobby for iOS
         run: |
           set -euo pipefail
-          echo "Using SDK: $SDK"
-          test -d "$SDK" || { echo "SDK missing"; exit 1; }
-          test -f "$SDK/SDKSettings.plist" || { echo "plist missing"; exit 1; }
+          test -d "$SDK"
+          test -f "$SDK/SDKSettings.plist"
 
           rm -rf dobby
           git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git dobby
 
-          if [ -f dobby/cmake/build_environment_check.cmake ]; then
-            printf 'set(CMAKE_SYSTEM_PROCESSOR "arm64")\n' | cat - dobby/cmake/build_environment_check.cmake > dobby/cmake/tmp.cmake
-            mv dobby/cmake/tmp.cmake dobby/cmake/build_environment_check.cmake
-          fi
+          # neutralize Dobby's platform check
+          printf 'set(CMAKE_SYSTEM_PROCESSOR "arm64")\n' > dobby/cmake/build_environment_check.cmake
 
           cd dobby
-
-          COMMON_FLAGS=(
-            -G "Unix Makefiles"
-            -DCMAKE_SYSTEM_PROCESSOR=arm64
-            -DCMAKE_OSX_ARCHITECTURES=arm64
-            -DCMAKE_OSX_SYSROOT="$SDK"
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
-            -DCMAKE_C_COMPILER=clang
-            -DCMAKE_CXX_COMPILER=clang++
-            -DCMAKE_C_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK"
-            -DCMAKE_CXX_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK"
-            -DCMAKE_AR=llvm-ar
-            -DCMAKE_RANLIB=llvm-ranlib
-            -DDOBBY_BUILD_EXAMPLE=OFF
+          cmake -B build -G "Unix Makefiles" \
+            -DCMAKE_SYSTEM_NAME=Darwin \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK" \
+            -DCMAKE_CXX_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK" \
+            -DCMAKE_AR=llvm-ar \
+            -DCMAKE_RANLIB=llvm-ranlib \
+            -DDOBBY_BUILD_EXAMPLE=OFF \
             -DDOBBY_BUILD_TEST=OFF
-          )
-
-          if ! cmake -B build "${COMMON_FLAGS[@]}" -DCMAKE_SYSTEM_NAME=iOS; then
-            echo "[!] CMake iOS failed — retrying with Darwin"
-            rm -rf build
-            cmake -B build "${COMMON_FLAGS[@]}" -DCMAKE_SYSTEM_NAME=Darwin
-          fi
 
           cmake --build build -j4
           find build -type f -name '*.a'
@@ -105,10 +63,7 @@ jobs:
       - name: Link luahook.dylib
         run: |
           set -euo pipefail
-          DOBBY_LIB=$(find dobby/build -type f -name 'libdobby.a' 2>/dev/null | head -n 1 || true)
-          if [ -z "$DOBBY_LIB" ]; then
-            DOBBY_LIB=$(find dobby/build -type f -name '*.a' 2>/dev/null | head -n 1 || true)
-          fi
+          DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1 || true)
           echo "Dobby: $DOBBY_LIB"
           test -n "$DOBBY_LIB"
 
