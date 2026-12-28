@@ -1,6 +1,6 @@
 // luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
 // Hooks luaL_loadbuffer/luaL_loadbufferx and lua_pcall/lua_pcallk.
-// Serves POST /v1.0/lua and GET /status on 127.0.0.1:8765.
+// Serves POST /v1.0/lua and GET /status on 0.0.0.0:8765 (LAN).
 // Symbols are resolved with dlsym, then by walking the Mach-O symtab of non-system images.
 // If the game binary is stripped, nothing resolves; GET /status shows what did.
 
@@ -482,7 +482,7 @@ static void server_thread() {
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(kPort);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s, (sockaddr*)&a, sizeof(a)) != 0) { fprintf(stderr, "[luahook] bind failed\n"); close(s); return; }
     if (listen(s, 16) != 0) { fprintf(stderr, "[luahook] listen failed\n"); close(s); return; }
     for (;;) {
