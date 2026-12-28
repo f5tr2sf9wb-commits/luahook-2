@@ -537,38 +537,102 @@ static void install_hook(const char* name, void* target, void* replace, void** o
     }
 }
 
-static void luahost_late_init() {
-    logline("late_init start");
-    for (int i = 0; i < 30; ++i) {
-        real_tolstring = (lua_tolstring_t)resolve_sym("lua_tolstring");
-        real_settop = (lua_settop_t)resolve_sym("lua_settop");
-        real_gettop = (lua_gettop_t)resolve_sym("lua_gettop");
+// ---- delayed init with infinite retry + diagnostics ----------------------
 
-        void* load = resolve_sym("luaL_loadbuffer");
-        void* loadx = resolve_sym("luaL_loadbufferx");
-        void* pcall = resolve_sym("lua_pcall");
-        void* pcallk = resolve_sym("lua_pcallk");
+static std::atomic<bool> g_server_started{false};
+static std::atomic<bool> g_install_tried{false};
 
-        if ((load || loadx) && (pcall || pcallk) &&
-            real_tolstring && real_settop && real_gettop) {
+static void log_probe() {
+    const char* names[] = {
+        "luaL_loadbuffer","luaL_loadbufferx","lua_load",
+        "lua_pcall","lua_pcallk","lua_call","lua_callk",
+        "lua_tolstring","lua_settop","lua_gettop",
+        "lua_pushstring","lua_getglobal","luaL_newstate",
+        "lua_newstate","lua_close", nullptr
+    };
+    for (int i = 0; names[i]; ++i) {
+        void* p = resolve_sym(names[i]);
+        logline(std::string("probe ") + names[i] + " = " +
+                std::to_string((unsigned long long)(uintptr_t)p));
+    }
+}
+
+static void log_images() {
+    uint32_t count = _dyld_image_count();
+    logline("images=" + std::to_string(count));
+    for (uint32_t i = 0; i < count; i++) {
+        const char* iname = _dyld_get_image_name(i);
+        if (!iname) continue;
+        if (strncmp(iname, "/usr/", 5) == 0 || strncmp(iname, "/System/", 8) == 0 ||
+            strncmp(iname, "/private/preboot/", 17) == 0)
+            continue;
+        const struct mach_header* hdr = _dyld_get_image_header(i);
+        if (!hdr) continue;
+        const struct mach_header_64* mh = (const struct mach_header_64*)hdr;
+        if (mh->magic != MH_MAGIC_64) continue;
+
+        const struct symtab_command* symtab = nullptr;
+        const struct load_command* cmd =
+            (const struct load_command*)((const char*)hdr + sizeof(struct mach_header_64));
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            if (cmd->cmdsize < sizeof(struct load_command)) break;
+            if (cmd->cmd == LC_SYMTAB) { symtab = (const struct symtab_command*)cmd; break; }
+            cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
+        }
+        if (!symtab) {
+            logline(std::string("img ") + iname + " no_symtab");
+        } else {
+            logline(std::string("img ") + iname + " nsyms=" + std::to_string(symtab->nsyms));
+        }
+    }
+}
+
+static void try_install_hooks() {
+    real_tolstring = (lua_tolstring_t)resolve_sym("lua_tolstring");
+    real_settop = (lua_settop_t)resolve_sym("lua_settop");
+    real_gettop = (lua_gettop_t)resolve_sym("lua_gettop");
+
+    void* load = resolve_sym("luaL_loadbuffer");
+    void* loadx = resolve_sym("luaL_loadbufferx");
+    void* pcall = resolve_sym("lua_pcall");
+    void* pcallk = resolve_sym("lua_pcallk");
+
+    if ((load || loadx) && (pcall || pcallk) &&
+        real_tolstring && real_settop && real_gettop) {
+        if (!g_install_tried.exchange(true)) {
+            logline("all lua symbols found, installing hooks");
             install_hook("luaL_loadbuffer", load, (void*)hook_loadbuffer, (void**)&orig_load);
             install_hook("luaL_loadbufferx", loadx, (void*)hook_loadbufferx, (void**)&orig_loadx);
             install_hook("lua_pcall", pcall, (void*)hook_pcall, (void**)&orig_pcall);
             install_hook("lua_pcallk", pcallk, (void*)hook_pcallk, (void**)&orig_pcallk);
-            if (eval_ready()) {
-                logline("hooks ready");
-                break;
-            }
         }
-        sleep(1);
     }
-    logline("starting server");
-    server_thread();
 }
 
 static void* init_thread_entry(void*) {
     sleep(3);
-    luahost_late_init();
+    logline("late_init start");
+    logline("starting server");
+    if (!g_server_started.exchange(true)) {
+        std::thread(server_thread).detach();
+    }
+
+    int ticks = 0;
+    bool probed = false;
+    for (;;) {
+        if (!eval_ready()) try_install_hooks();
+        if (eval_ready()) {
+            logline("hooks ready");
+            break;
+        }
+        if (!probed && ticks == 5) {
+            probed = true;
+            log_probe();
+            log_images();
+        }
+        sleep(1);
+        ticks++;
+    }
     return nullptr;
 }
 
