@@ -130,7 +130,13 @@ jobs:
             configure Darwin
           fi
 
-          cmake --build build -j"$(nproc)"
+          # build only dobby_static: Dobby's CMakeLists also defines a plain shared
+          # "dobby" target and a "DobbyX" framework target, neither of which we need,
+          # and the shared one fails to link under this cross toolchain (ld64.lld
+          # rejects it for missing -platform_version/-arch, confirmed in CI logs).
+          # Building "all" makes that failure abort the step even though dobby_static
+          # itself succeeds, so build only the target we actually link against.
+          cmake --build build --target dobby_static -j"$(nproc)"
           find build -type f -name '*.a'
           test -n "$(find build -type f -name '*.a' | head -n 1)"
 
