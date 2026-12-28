@@ -1,6 +1,6 @@
 // luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
-// Game opens. nlist scan finds Lua symbols (dlsym returns 0 on stripped builds).
-// Hooks install only after game is up. Server on 0.0.0.0:8765.
+// Constructor spawns thread only. Hooks install 15s later, after game loads.
+// nlist scan uses __LINKEDIT.vmaddr + (symoff - fileoff) — correct math.
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -85,19 +85,37 @@ static std::string jesc(const char* s) {
     o += "\""; return o;
 }
 
-static inline uintptr_t strip_pac(uintptr_t p) { return p & 0x0000FFFFFFFFFFFFULL; }
-
-// ============ nlist scan ============
+// ============ nlist scan (CORRECT __LINKEDIT math) ============
 static void* scan_image_nlist(const struct mach_header_64* hdr, intptr_t slide, const char* name) {
+    if (!hdr || hdr->magic != MH_MAGIC_64) return nullptr;
+
     const struct load_command* lc = (const struct load_command*)(hdr + 1);
     struct symtab_command* symtab = nullptr;
+    const struct segment_command_64* linkedit = nullptr;
+
     for (uint32_t i = 0; i < hdr->ncmds; i++) {
-        if (lc->cmd == LC_SYMTAB) { symtab = (struct symtab_command*)lc; break; }
+        if (lc->cmdsize < sizeof(struct load_command)) return nullptr;
+        if (lc->cmd == LC_SYMTAB) {
+            symtab = (struct symtab_command*)lc;
+        } else if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+        }
         lc = (const struct load_command*)((const char*)lc + lc->cmdsize);
     }
-    if (!symtab || !symtab->nsyms) return nullptr;
-    const struct nlist_64* nl = (const struct nlist_64*)((const char*)hdr + symtab->symoff);
-    const char* strtab = (const char*)hdr + symtab->stroff;
+
+    if (!symtab || !linkedit || !symtab->nsyms) return nullptr;
+    if (symtab->nsyms > 500000) return nullptr;
+    if (symtab->symoff < linkedit->fileoff) return nullptr;
+    if (symtab->stroff < linkedit->fileoff) return nullptr;
+
+    // The __LINKEDIT segment in memory:
+    const char* linkedit_base = (const char*)(linkedit->vmaddr + slide);
+    // Symbol table starts at (symoff - fileoff) relative to LINKEDIT base
+    const struct nlist_64* nl =
+        (const struct nlist_64*)(linkedit_base + (symtab->symoff - linkedit->fileoff));
+    const char* strtab = linkedit_base + (symtab->stroff - linkedit->fileoff);
+
     for (uint32_t i = 0; i < symtab->nsyms; i++) {
         if (nl[i].n_type & N_STAB) continue;
         if (!nl[i].n_un.n_strx) continue;
@@ -121,8 +139,7 @@ static void* find_sym(const char* name) {
         void* a = scan_image_nlist(hdr, _dyld_get_image_vmaddr_slide(i), name);
         if (a) {
             char b[256];
-            snprintf(b, sizeof b, "find_sym(%s) via nlist=%p (img %u)",
-                     name, a, i);
+            snprintf(b, sizeof b, "find_sym(%s) nlist=%p img=%u", name, a, i);
             logline(b);
             return a;
         }
@@ -131,18 +148,8 @@ static void* find_sym(const char* name) {
 }
 
 // ============ eval ============
-
 static bool eval_ready() {
     return (orig_load || orig_loadx) && (orig_pcall || orig_pcallk);
-}
-
-static std::string read_tostring(lua_State* L) {
-    // Use lua_tolstring via a Lua wrapper — safer than poking lua stack.
-    // We're already inside a pcall wrapper; the wrapped chunk returns strings.
-    // If we can't read, return empty.
-    if (!L) return "";
-    // Fallback: rely on the Lua code itself to stringify results.
-    return "";
 }
 
 static int do_load(lua_State* L, const std::string& c) {
@@ -170,8 +177,6 @@ static void run_pending(lua_State* L) {
     }
     if (!have) { g_in_eval = false; return; }
 
-    // The wrapped Lua code returns either "OK:<value>" or "ERR:<message>".
-    // We capture the result via a global set inside Lua (safer than tolstring).
     std::string wrapper =
         "_G.__rbasket_out = nil\n"
         "local ok, res = pcall(function(...)\n"
@@ -189,14 +194,10 @@ static void run_pending(lua_State* L) {
     }
     do_pcall(L);
 
-    // Read _G.__rbasket_out via Lua: return it as a string.
     int r2 = do_load(L, "return tostring(_G.__rbasket_out or '')");
     std::string out;
     if (r2 == 0) {
-        // Call directly — pcall returns 1 result on stack.
-        if (orig_pcallk) orig_pcallk(L, 0, 1, 0, 0, nullptr);
-        else orig_pcall(L, 0, 1, 0);
-        // Use tolstring from nlist
+        do_pcall(L);
         static lua_tolstring_t f_tolstr = nullptr;
         if (!f_tolstr) f_tolstr = (lua_tolstring_t)find_sym("lua_tolstring");
         if (f_tolstr) {
@@ -212,7 +213,6 @@ static void run_pending(lua_State* L) {
                     out = "{\"result\":" + jesc(raw.c_str()) + "}";
             }
         }
-        // Pop
         static lua_settop_t f_settop = nullptr;
         if (!f_settop) f_settop = (lua_settop_t)find_sym("lua_settop");
         if (f_settop) f_settop(L, -2);
@@ -365,7 +365,6 @@ static void server_thread() {
 }
 
 // ============ hooks install ============
-
 static bool can_patch(void* addr) {
     if (!addr) return false;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
@@ -381,14 +380,13 @@ static void install_hk(const char* nm, void* tg, void* rp, void** ori) {
     if (!tg) { logline(std::string(nm) + " not found"); return; }
     if (!can_patch(tg)) { logline(std::string(nm) + " not patchable"); return; }
     int rc = DobbyHook(tg, rp, ori);
-    char b[128];
+    char b[160];
     snprintf(b, sizeof b, "%s hook rc=%d target=%p", nm, rc, tg);
     logline(b);
     if (rc != 0) *ori = nullptr;
 }
 
 static void try_hooks() {
-    // Hook only what's missing — re-entrant safe.
     if (!orig_load) {
         void* p = find_sym("luaL_loadbuffer");
         if (p) install_hk("luaL_loadbuffer", p, (void*)hk_loadbuffer, (void**)&orig_load);
@@ -408,27 +406,28 @@ static void try_hooks() {
 }
 
 static void* init_thread(void*) {
-    // Sleep first — game needs to load and reach Lua init before we touch it.
-    sleep(8);
-    logline("late_init start");
+    logline("=== init_thread started ===");
+    sleep(15);   // longer — game needs time to fully load
+    logline("sleep done, starting server");
     std::thread(server_thread).detach();
 
-    // Try up to 60 times over 60 seconds.
     for (int i = 0; i < 60; ++i) {
+        logline("try_hooks iter " + std::to_string(i));
         try_hooks();
         if (eval_ready()) {
-            logline("hooks ready");
+            logline("=== hooks ready ===");
             break;
         }
         sleep(1);
     }
-    if (!eval_ready()) logline("hooks never installed");
+    if (!eval_ready()) logline("=== hooks never installed ===");
     return nullptr;
 }
 
 __attribute__((constructor))
 static void luahost_init() {
-    // Minimal constructor — only spawn thread. NEVER touch memory here.
+    logline("=== constructor called ===");
     pthread_t t;
     if (pthread_create(&t, nullptr, init_thread, nullptr) == 0) pthread_detach(t);
+    else logline("pthread_create failed");
 }
