@@ -1,5 +1,5 @@
-// luahook.cpp v5 — find_reg + BL disassembly. No nlist scan.
-// Constructor: pthread_create only. Game stays alive.
+// luahook.cpp — original working structure + find_reg-based hook install
+// dlsym returns 0 on stripped build → fall back to find_reg + BL target
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -35,8 +35,6 @@ typedef int (*luaL_loadbuffer_t)(lua_State*, const char*, size_t, const char*);
 typedef int (*luaL_loadbufferx_t)(lua_State*, const char*, size_t, const char*, const char*);
 typedef int (*lua_pcall_t)(lua_State*, int, int, int);
 typedef int (*lua_pcallk_t)(lua_State*, int, int, int, intptr_t, void*);
-typedef const char* (*lua_tolstring_t)(lua_State*, int, size_t*);
-typedef void (*lua_settop_t)(lua_State*, int);
 
 static constexpr uint16_t kPort = 8765;
 static constexpr size_t kMaxHeader = 64 * 1024;
@@ -83,7 +81,7 @@ static std::string jesc(const char* s) {
 }
 static inline uintptr_t strip_pac(uintptr_t p) { return p & 0x0000FFFFFFFFFFFFULL; }
 
-// ============ Mach-O main binary scan (SAFE: reads only __TEXT/__cstring/__DATA) ============
+// ============ SAFE main binary scan (identical to original) ============
 struct SegRange { uintptr_t lo, hi; };
 struct MainInfo {
     bool ok = false;
@@ -97,10 +95,11 @@ static MainInfo g_m;
 static void init_main() {
     if (g_m.ok) return;
     const struct mach_header* hdr = _dyld_get_image_header(0);
-    if (!hdr) { logline("v5: no hdr"); return; }
+    if (!hdr) { logline("init_main: no hdr"); return; }
     const struct mach_header_64* mh = (const struct mach_header_64*)hdr;
-    if (mh->magic != MH_MAGIC_64) { logline("v5: not 64"); return; }
+    if (mh->magic != MH_MAGIC_64) { logline("init_main: not 64"); return; }
     g_m.slide = _dyld_get_image_vmaddr_slide(0);
+    logline(std::string("init_main: ") + _dyld_get_image_name(0) + " slide=" + std::to_string(g_m.slide));
 
     const struct load_command* cmd =
         (const struct load_command*)((const char*)hdr + sizeof(struct mach_header_64));
@@ -128,10 +127,9 @@ static void init_main() {
         cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
     }
     char buf[256];
-    snprintf(buf, sizeof buf, "v5: text=%lx-%lx cstr=%lx-%lx data=%zu",
+    snprintf(buf, sizeof buf, "init_main: text=%lx-%lx cstr=%lx-%lx data=%zu",
              (unsigned long)g_m.text_lo, (unsigned long)g_m.text_hi,
-             (unsigned long)g_m.cstr_lo, (unsigned long)g_m.cstr_hi,
-             g_m.data.size());
+             (unsigned long)g_m.cstr_lo, (unsigned long)g_m.cstr_hi, g_m.data.size());
     logline(buf);
     g_m.ok = g_m.text_lo && g_m.cstr_lo && !g_m.data.empty();
 }
@@ -173,35 +171,24 @@ static uintptr_t find_reg(const char* name) {
 }
 
 static inline bool is_bl(uint32_t i) { return (i & 0xFC000000) == 0x94000000; }
-static inline bool is_b(uint32_t i)  { return (i & 0xFC000000) == 0x14000000; }
 static inline uintptr_t bl_tgt(uintptr_t pc, uint32_t i) {
     int32_t imm = (int32_t)(i << 6) >> 6;
     return pc + (int64_t)imm * 4;
 }
 
-// Return first BL target inside __TEXT that isn't a common trampoline
-static uintptr_t find_bl_target(uintptr_t fn, const char* tag) {
+// First BL target inside __TEXT — this is lua_pcallk / luaL_loadbufferx inside luaB_*
+static uintptr_t first_bl(uintptr_t fn) {
     if (fn < g_m.text_lo || fn >= g_m.text_hi) return 0;
-    uintptr_t lim = fn + (uintptr_t)600;
+    uintptr_t lim = fn + 800;
     if (lim > g_m.text_hi) lim = g_m.text_hi;
-    int seen = 0;
-    uintptr_t first = 0;
     for (uintptr_t pc = fn; pc + 4 <= lim; pc += 4) {
         uint32_t i = *(uint32_t*)pc;
         if (is_bl(i)) {
             uintptr_t t = bl_tgt(pc, i);
-            if (t >= g_m.text_lo && t < g_m.text_hi) {
-                char b[96];
-                snprintf(b, sizeof b, "  BL[%s] @%lx -> %lx", tag,
-                         (unsigned long)pc, (unsigned long)t);
-                logline(b);
-                if (!first) first = t;
-                seen++;
-                if (seen >= 6) break;
-            }
+            if (t >= g_m.text_lo && t < g_m.text_hi) return t;
         }
     }
-    return first;
+    return 0;
 }
 
 // ============ eval ============
@@ -255,8 +242,8 @@ static void run_pending(lua_State* L) {
     std::string out;
     if (r2 == 0) {
         do_pcall(L);
-        static lua_tolstring_t f_tolstr = nullptr;
-        if (!f_tolstr) f_tolstr = (lua_tolstring_t)dlsym(RTLD_DEFAULT, "lua_tolstring");
+        static auto f_tolstr = (const char* (*)(lua_State*, int, size_t*))nullptr;
+        if (!f_tolstr) f_tolstr = (const char* (*)(lua_State*, int, size_t*))dlsym(RTLD_DEFAULT, "lua_tolstring");
         if (f_tolstr) {
             size_t n = 0;
             const char* r = f_tolstr(L, -1, &n);
@@ -270,8 +257,8 @@ static void run_pending(lua_State* L) {
                     out = "{\"result\":" + jesc(raw.c_str()) + "}";
             }
         }
-        static lua_settop_t f_settop = nullptr;
-        if (!f_settop) f_settop = (lua_settop_t)dlsym(RTLD_DEFAULT, "lua_settop");
+        static auto f_settop = (void (*)(lua_State*, int))nullptr;
+        if (!f_settop) f_settop = (void (*)(lua_State*, int))dlsym(RTLD_DEFAULT, "lua_settop");
         if (f_settop) f_settop(L, -2);
     }
     if (out.empty()) out = "{\"error\":\"no result\"}";
@@ -405,12 +392,12 @@ static void handle_client(int cfd) {
 
 static void server_thread() {
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) { logline("v5: socket fail"); return; }
+    if (s < 0) { logline("socket fail"); return; }
     int yes = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(kPort); a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s, (sockaddr*)&a, sizeof a) != 0) { logline("v5: bind fail"); close(s); return; }
-    if (listen(s, 16) != 0) { logline("v5: listen fail"); close(s); return; }
-    logline("v5: bind ok port 8765");
+    if (bind(s, (sockaddr*)&a, sizeof a) != 0) { logline("bind fail"); close(s); return; }
+    if (listen(s, 16) != 0) { logline("listen fail"); close(s); return; }
+    logline("bind ok port 8765");
     for (;;) {
         int c = accept(s, nullptr, nullptr);
         if (c < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
@@ -418,7 +405,7 @@ static void server_thread() {
     }
 }
 
-// ============ hook install ============
+// ============ hooks install — dlsym first, find_reg fallback ============
 static bool can_patch(void* addr) {
     if (!addr) return false;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
@@ -431,65 +418,63 @@ static bool can_patch(void* addr) {
 }
 
 static void install_hk(const char* nm, void* tg, void* rp, void** ori) {
-    if (!tg) { logline(std::string("v5: ") + nm + " not found"); return; }
-    if (!can_patch(tg)) { logline(std::string("v5: ") + nm + " not patchable"); return; }
+    if (!tg) { logline(std::string(nm) + " not found"); return; }
+    if (!can_patch(tg)) { logline(std::string(nm) + " not patchable"); return; }
     int rc = DobbyHook(tg, rp, ori);
     char b[160];
-    snprintf(b, sizeof b, "v5: %s hook rc=%d target=%p", nm, rc, tg);
+    snprintf(b, sizeof b, "%s hook rc=%d target=%p", nm, rc, tg);
     logline(b);
     if (rc != 0) *ori = nullptr;
 }
 
-// ============ find lua via find_reg + BL disassembly ============
-static bool find_lua_via_reg() {
-    init_main();
-    if (!g_m.ok) { logline("v5: main not ready"); return false; }
+static void try_hooks() {
+    // 1. dlsym path (fast — works if exports present)
+    void* l = dlsym(RTLD_DEFAULT, "luaL_loadbuffer");
+    void* lx = dlsym(RTLD_DEFAULT, "luaL_loadbufferx");
+    void* pc = dlsym(RTLD_DEFAULT, "lua_pcall");
+    void* pck = dlsym(RTLD_DEFAULT, "lua_pcallk");
+    if (l && !orig_load) install_hk("luaL_loadbuffer", l, (void*)hk_loadbuffer, (void**)&orig_load);
+    if (lx && !orig_loadx) install_hk("luaL_loadbufferx", lx, (void*)hk_loadbufferx, (void**)&orig_loadx);
+    if (pc && !orig_pcall) install_hk("lua_pcall", pc, (void*)hk_pcall, (void**)&orig_pcall);
+    if (pck && !orig_pcallk) install_hk("lua_pcallk", pck, (void*)hk_pcallk, (void**)&orig_pcallk);
 
+    // 2. find_reg fallback (dlsym returns 0 on stripped main binary)
     if (!orig_pcallk && !orig_pcall) {
         uintptr_t fn = find_reg("pcall");
-        char b[96]; snprintf(b, sizeof b, "v5: luaB_pcall=%lx", (unsigned long)fn);
-        logline(b);
         if (fn) {
-            uintptr_t tgt = find_bl_target(fn, "pcall");
-            snprintf(b, sizeof b, "v5: lua_pcallk cand=%lx", (unsigned long)tgt);
+            uintptr_t tgt = first_bl(fn);
+            char b[128]; snprintf(b, sizeof b, "find_reg(pcall)=%lx -> BL=%lx",
+                                   (unsigned long)fn, (unsigned long)tgt);
             logline(b);
-            if (tgt) install_hk("lua_pcallk", (void*)tgt, (void*)hk_pcallk, (void**)&orig_pcallk);
+            if (tgt) install_hk("lua_pcallk(fr)", (void*)tgt, (void*)hk_pcallk, (void**)&orig_pcallk);
         }
     }
-
     if (!orig_loadx && !orig_load) {
         uintptr_t fn = find_reg("loadstring");
         if (!fn) fn = find_reg("load");
-        if (!fn) fn = find_reg("loadfile");
-        char b[96]; snprintf(b, sizeof b, "v5: luaB_load=%lx", (unsigned long)fn);
-        logline(b);
         if (fn) {
-            uintptr_t tgt = find_bl_target(fn, "load");
-            snprintf(b, sizeof b, "v5: luaL_loadbufferx cand=%lx", (unsigned long)tgt);
+            uintptr_t tgt = first_bl(fn);
+            char b[128]; snprintf(b, sizeof b, "find_reg(load)=%lx -> BL=%lx",
+                                   (unsigned long)fn, (unsigned long)tgt);
             logline(b);
-            if (tgt) install_hk("luaL_loadbufferx", (void*)tgt, (void*)hk_loadbufferx, (void**)&orig_loadx);
+            if (tgt) install_hk("luaL_loadbufferx(fr)", (void*)tgt, (void*)hk_loadbufferx, (void**)&orig_loadx);
         }
     }
-
-    return eval_ready();
 }
 
-// ============ init ============
-static void* init_thread(void*) {
-    logline("v5: === init_thread started ===");
-    sleep(20);
-    logline("v5: === alive at 20s ===");
-    std::thread(server_thread).detach();
-    logline("v5: === server up ===");
+// ============ init — identical to working original ============
+static std::atomic<bool> g_scan_done{false};
 
-    for (int i = 0; i < 60; ++i) {
-        if (eval_ready()) { logline("v5: === hooks ready ==="); break; }
-        logline("v5: scan iter " + std::to_string(i));
-        find_lua_via_reg();
-        if (eval_ready()) { logline("v5: === hooks ready ==="); break; }
+static void* init_thread(void*) {
+    sleep(3);
+    logline("late_init start");
+    std::thread(server_thread).detach();
+    for (int i = 0; i < 30; ++i) {
+        if (!eval_ready()) try_hooks();
+        if (eval_ready()) { logline("hooks ready"); break; }
         sleep(1);
     }
-    if (!eval_ready()) logline("v5: === hooks never installed ===");
+    if (!eval_ready()) logline("hooks not ready after 30s");
     return nullptr;
 }
 
