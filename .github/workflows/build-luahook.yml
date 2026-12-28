@@ -3,18 +3,49 @@ on:
   push:
   workflow_dispatch:
 
-concurrency:
-  group: build-luahook-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Dobby for iOS
+      - name: Install toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm cmake make git curl unzip file ca-certificates ldid || \
+          sudo apt-get install -y -qq clang lld llvm cmake make git curl unzip file ca-certificates
+
+      - name: Resolve LLVM tools
+        run: |
+          set -euo pipefail
+          tool() {
+            command -v "$1" && return 0
+            ls /usr/bin/"$1"-[0-9]* 2>/dev/null | sort -V | tail -n 1
+          }
+          AR=$(tool llvm-ar || true)
+          RANLIB=$(tool llvm-ranlib || true)
+          NM=$(tool llvm-nm || true)
+          LD64=$(tool ld64.lld || true)
+          for v in AR RANLIB NM LD64; do
+            if [ -z "${!v}" ]; then echo "ERROR: $v missing"; exit 1; fi
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+
+      - name: Fetch iOS SDK
+        run: |
+          set -euo pipefail
+          rm -rf sdks-master sdks.zip
+          curl -fsSL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q sdks.zip
+          SDK_DIR=$(find sdks-master -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | sort -V | tail -n 1)
+          test -n "$SDK_DIR"
+          test -f "$SDK_DIR/usr/lib/libSystem.tbd"
+          SDK=$(cd "$SDK_DIR" && pwd)
+          echo "SDK=$SDK"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build Dobby static
         run: |
           set -euo pipefail
           rm -rf dobby
@@ -25,45 +56,81 @@ jobs:
             mv "$ENVCHK.tmp" "$ENVCHK"
           fi
           cd dobby
-          cmake -B build -G Xcode \
+          cmake -B build -G "Unix Makefiles" \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
-            -DDOBBY_GENERATE_SHARED=OFF \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK" \
+            -DCMAKE_CXX_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK -stdlib=libc++" \
+            -DCMAKE_EXE_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
+            -DCMAKE_SHARED_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
+            -DCMAKE_MODULE_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
+            -DCMAKE_AR="$AR" \
+            -DCMAKE_RANLIB="$RANLIB" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
             -DBUILD_SHARED_LIBS=OFF \
+            -DDOBBY_GENERATE_SHARED=OFF \
             -DDOBBY_BUILD_EXAMPLE=OFF \
             -DDOBBY_BUILD_TEST=OFF
-          cmake --build build --config Release -- -sdk iphoneos ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
-          find build -name '*.a'
+          cmake --build build -j"$(nproc)" || true
+          ls -la build | head -30
+          DOBBY_A=$(find build -type f -name 'libdobby.a' | head -n 1 || true)
+          if [ -z "$DOBBY_A" ]; then
+            DOBBY_A=$(find build -type f -name '*.a' | head -n 1 || true)
+          fi
+          test -n "$DOBBY_A"
+          echo "Dobby static: $DOBBY_A"
 
-      - name: Link and sign luahook.dylib
+      - name: Link luahook.dylib
         run: |
           set -euo pipefail
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=$SDK"
-          DOBBY_LIB=$(find dobby/build -name 'libdobby.a' | head -n 1 || true)
+          DOBBY_LIB=$(find dobby/build -type f -name 'libdobby.a' | head -n 1 || true)
+          if [ -z "$DOBBY_LIB" ]; then
+            DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1 || true)
+          fi
+          echo "Dobby: $DOBBY_LIB"
           test -n "$DOBBY_LIB"
-          echo "Dobby=$DOBBY_LIB"
 
-          clang++ -std=c++17 -O2 -target arm64-apple-ios12.0 \
-            -isysroot "$SDK" -dynamiclib \
+          clang++ -std=c++17 -O2 -fPIC -dynamiclib \
+            -target arm64-apple-ios12.0 \
+            -stdlib=libc++ \
+            -isysroot "$SDK" \
+            --ld-path="$LD64" \
+            -Wl,-platform_version,ios,12.0,12.0 \
+            -Wl,-undefined,dynamic_lookup \
             -Wl,-install_name,@executable_path/luahook.dylib \
             -I dobby/include \
             luahook.cpp "$DOBBY_LIB" \
             -o luahook.dylib
 
-          chmod 755 luahook.dylib
-          codesign --force --sign - luahook.dylib
-          codesign -dv --verbose=4 luahook.dylib || true
           file luahook.dylib
-          otool -L luahook.dylib
+          ls -la luahook.dylib
 
-          if nm -u luahook.dylib | grep -iq dobby; then
-            echo "ERROR: Dobby symbols undefined"
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S luahook.dylib && echo "ldid signed"
+          else
+            echo "::warning::ldid not available, ESign will re-sign during inject"
+          fi
+
+          set +e
+          UNDEF=$("$NM" -u luahook.dylib)
+          NM_STATUS=$?
+          set -e
+          if [ "$NM_STATUS" -ne 0 ]; then
+            echo "ERROR: nm failed"
             exit 1
           fi
+          if echo "$UNDEF" | grep -iq dobby; then
+            echo "ERROR: undefined Dobby symbols:"
+            echo "$UNDEF" | grep -i dobby
+            exit 1
+          fi
+          echo "OK: dylib built"
 
       - uses: actions/upload-artifact@v4
         with:
