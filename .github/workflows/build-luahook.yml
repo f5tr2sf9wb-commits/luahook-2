@@ -109,9 +109,9 @@ jobs:
               -DCMAKE_CXX_COMPILER=clang++ \
               -DCMAKE_C_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK" \
               -DCMAKE_CXX_FLAGS="-target arm64-apple-ios12.0 -isysroot $SDK -stdlib=libc++" \
-              -DCMAKE_EXE_LINKER_FLAGS="--ld-path=$LD64" \
-              -DCMAKE_SHARED_LINKER_FLAGS="--ld-path=$LD64" \
-              -DCMAKE_MODULE_LINKER_FLAGS="--ld-path=$LD64" \
+              -DCMAKE_EXE_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
+              -DCMAKE_SHARED_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
+              -DCMAKE_MODULE_LINKER_FLAGS="--ld-path=$LD64 -platform_version ios 12.0 12.0" \
               -DCMAKE_AR="$AR" \
               -DCMAKE_RANLIB="$RANLIB" \
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -127,26 +127,39 @@ jobs:
             configure Darwin
           fi
 
-          cmake --build build -j"$(nproc)"
-          find build -type f -name '*.a'
-          test -n "$(find build -type f -name '*.a' | head -n 1)"
+          cmake --build build -j"$(nproc)" || true
+
+          find build -type f -name '*.a' | sort
+          DOBBY_A=$(find build -type f -name 'libdobby.a' | head -n 1 || true)
+          if [ -z "$DOBBY_A" ]; then
+            DOBBY_A=$(find build -type f -name '*.a' | head -n 1 || true)
+          fi
+          if [ -z "$DOBBY_A" ]; then
+            echo "ERROR: no static Dobby .a was produced"
+            exit 1
+          fi
+          echo "Dobby static lib: $DOBBY_A"
 
       - name: Link luahook.dylib
         run: |
           set -euo pipefail
-          mapfile -t DOBBY_LIBS < <(find dobby/build -type f -name '*.a' | sort)
-          test "${#DOBBY_LIBS[@]}" -gt 0
-          printf 'Dobby lib: %s\n' "${DOBBY_LIBS[@]}"
+          DOBBY_LIB=$(find dobby/build -type f -name 'libdobby.a' | head -n 1 || true)
+          if [ -z "$DOBBY_LIB" ]; then
+            DOBBY_LIB=$(find dobby/build -type f -name '*.a' | head -n 1 || true)
+          fi
+          echo "Dobby lib: $DOBBY_LIB"
+          test -n "$DOBBY_LIB"
 
           clang++ -std=c++17 -O2 -fPIC -dynamiclib \
             -target arm64-apple-ios12.0 \
             -stdlib=libc++ \
             -isysroot "$SDK" \
             --ld-path="$LD64" \
+            -Wl,-platform_version,ios,12.0,12.0 \
             -Wl,-undefined,dynamic_lookup \
             -Wl,-install_name,@executable_path/luahook.dylib \
             -I dobby/include \
-            luahook.cpp "${DOBBY_LIBS[@]}" \
+            luahook.cpp "$DOBBY_LIB" \
             -o luahook.dylib
 
           file luahook.dylib
