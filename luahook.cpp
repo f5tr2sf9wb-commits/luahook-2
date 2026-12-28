@@ -1,5 +1,5 @@
-// luahook.cpp — original working structure + find_reg-based hook install
-// dlsym returns 0 on stripped build → fall back to find_reg + BL target
+// luahook.cpp — safe version. Hooks luaB_pcall directly (find_reg). No BL target guessing.
+// Uses careful nlist scan for API functions (lua_pcallk, luaL_loadbufferx, lua_tolstring).
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -35,6 +35,10 @@ typedef int (*luaL_loadbuffer_t)(lua_State*, const char*, size_t, const char*);
 typedef int (*luaL_loadbufferx_t)(lua_State*, const char*, size_t, const char*, const char*);
 typedef int (*lua_pcall_t)(lua_State*, int, int, int);
 typedef int (*lua_pcallk_t)(lua_State*, int, int, int, intptr_t, void*);
+typedef const char* (*lua_tolstring_t)(lua_State*, int, size_t*);
+typedef void (*lua_settop_t)(lua_State*, int);
+typedef int (*lua_gettop_t)(lua_State*);
+typedef int (*luaB_fn_t)(lua_State*);
 
 static constexpr uint16_t kPort = 8765;
 static constexpr size_t kMaxHeader = 64 * 1024;
@@ -44,6 +48,9 @@ static luaL_loadbuffer_t  orig_load  = nullptr;
 static luaL_loadbufferx_t orig_loadx = nullptr;
 static lua_pcall_t        orig_pcall = nullptr;
 static lua_pcallk_t       orig_pcallk = nullptr;
+static lua_tolstring_t    fp_tolstring = nullptr;
+static lua_settop_t       fp_settop = nullptr;
+static lua_gettop_t       fp_gettop = nullptr;
 
 struct Job { uint64_t id; std::string code; };
 static std::mutex g_queue_mu, g_result_mu, g_req_mu;
@@ -81,7 +88,7 @@ static std::string jesc(const char* s) {
 }
 static inline uintptr_t strip_pac(uintptr_t p) { return p & 0x0000FFFFFFFFFFFFULL; }
 
-// ============ SAFE main binary scan (identical to original) ============
+// ============ find_reg (same as working original) ============
 struct SegRange { uintptr_t lo, hi; };
 struct MainInfo {
     bool ok = false;
@@ -95,11 +102,10 @@ static MainInfo g_m;
 static void init_main() {
     if (g_m.ok) return;
     const struct mach_header* hdr = _dyld_get_image_header(0);
-    if (!hdr) { logline("init_main: no hdr"); return; }
+    if (!hdr) return;
     const struct mach_header_64* mh = (const struct mach_header_64*)hdr;
-    if (mh->magic != MH_MAGIC_64) { logline("init_main: not 64"); return; }
+    if (mh->magic != MH_MAGIC_64) return;
     g_m.slide = _dyld_get_image_vmaddr_slide(0);
-    logline(std::string("init_main: ") + _dyld_get_image_name(0) + " slide=" + std::to_string(g_m.slide));
 
     const struct load_command* cmd =
         (const struct load_command*)((const char*)hdr + sizeof(struct mach_header_64));
@@ -126,11 +132,6 @@ static void init_main() {
         }
         cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
     }
-    char buf[256];
-    snprintf(buf, sizeof buf, "init_main: text=%lx-%lx cstr=%lx-%lx data=%zu",
-             (unsigned long)g_m.text_lo, (unsigned long)g_m.text_hi,
-             (unsigned long)g_m.cstr_lo, (unsigned long)g_m.cstr_hi, g_m.data.size());
-    logline(buf);
     g_m.ok = g_m.text_lo && g_m.cstr_lo && !g_m.data.empty();
 }
 
@@ -170,25 +171,59 @@ static uintptr_t find_reg(const char* name) {
     return 0;
 }
 
-static inline bool is_bl(uint32_t i) { return (i & 0xFC000000) == 0x94000000; }
-static inline uintptr_t bl_tgt(uintptr_t pc, uint32_t i) {
-    int32_t imm = (int32_t)(i << 6) >> 6;
-    return pc + (int64_t)imm * 4;
-}
+// ============ careful nlist scan (image 0 only, with bounds checks) ============
+static void* nlist_image0(const char* name) {
+    const struct mach_header_64* hdr = (const struct mach_header_64*)_dyld_get_image_header(0);
+    if (!hdr || hdr->magic != MH_MAGIC_64) return nullptr;
+    if (hdr->ncmds > 10000) return nullptr;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
 
-// First BL target inside __TEXT — this is lua_pcallk / luaL_loadbufferx inside luaB_*
-static uintptr_t first_bl(uintptr_t fn) {
-    if (fn < g_m.text_lo || fn >= g_m.text_hi) return 0;
-    uintptr_t lim = fn + 800;
-    if (lim > g_m.text_hi) lim = g_m.text_hi;
-    for (uintptr_t pc = fn; pc + 4 <= lim; pc += 4) {
-        uint32_t i = *(uint32_t*)pc;
-        if (is_bl(i)) {
-            uintptr_t t = bl_tgt(pc, i);
-            if (t >= g_m.text_lo && t < g_m.text_hi) return t;
+    const struct load_command* lc = (const struct load_command*)(hdr + 1);
+    struct symtab_command* symtab = nullptr;
+    const struct segment_command_64* linkedit = nullptr;
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > 100000) return nullptr;
+        if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command*)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+        }
+        lc = (const struct load_command*)((const char*)lc + lc->cmdsize);
+    }
+    if (!symtab || !linkedit) return nullptr;
+    if (!symtab->nsyms || symtab->nsyms > 100000) return nullptr;
+    if (symtab->symoff < linkedit->fileoff || symtab->stroff < linkedit->fileoff) return nullptr;
+
+    const char* lb = (const char*)(linkedit->vmaddr + slide);
+    uintptr_t nlist_addr = (uintptr_t)lb + (symtab->symoff - linkedit->fileoff);
+    uintptr_t strtab_addr = (uintptr_t)lb + (symtab->stroff - linkedit->fileoff);
+    uintptr_t linkedit_end = (uintptr_t)(linkedit->vmaddr + slide) + linkedit->vmsize;
+
+    // bounds: nlist array fits in linkedit
+    if (nlist_addr + (uintptr_t)symtab->nsyms * sizeof(struct nlist_64) > linkedit_end) return nullptr;
+    if (strtab_addr >= linkedit_end) return nullptr;
+
+    const struct nlist_64* nl = (const struct nlist_64*)nlist_addr;
+    const char* strtab = (const char*)strtab_addr;
+    size_t strtab_size = linkedit_end - strtab_addr;
+
+    for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        if (nl[i].n_type & N_STAB) continue;
+        if (!nl[i].n_un.n_strx || nl[i].n_un.n_strx >= strtab_size) continue;
+        const char* s = strtab + nl[i].n_un.n_strx;
+        if (!s[0]) continue;
+        const char* cmp = (s[0] == '_') ? s + 1 : s;
+        if (strcmp(cmp, name) == 0 && nl[i].n_value) {
+            return (void*)(nl[i].n_value + slide);
         }
     }
-    return 0;
+    return nullptr;
+}
+
+static void* find_api(const char* name) {
+    void* p = dlsym(RTLD_DEFAULT, name);
+    if (p) return p;
+    return nlist_image0(name);
 }
 
 // ============ eval ============
@@ -206,7 +241,7 @@ static int do_pcall(lua_State* L) {
 }
 
 static void run_pending(lua_State* L) {
-    if (g_pending.load() == 0 || !L || !eval_ready()) return;
+    if (g_pending.load() == 0 || !L || !eval_ready() || !fp_tolstring || !fp_settop) return;
     if (g_in_eval.exchange(true)) return;
     Job job{0, std::string()};
     bool have = false;
@@ -242,24 +277,18 @@ static void run_pending(lua_State* L) {
     std::string out;
     if (r2 == 0) {
         do_pcall(L);
-        static auto f_tolstr = (const char* (*)(lua_State*, int, size_t*))nullptr;
-        if (!f_tolstr) f_tolstr = (const char* (*)(lua_State*, int, size_t*))dlsym(RTLD_DEFAULT, "lua_tolstring");
-        if (f_tolstr) {
-            size_t n = 0;
-            const char* r = f_tolstr(L, -1, &n);
-            if (r && n) {
-                std::string raw(r, n);
-                if (raw.rfind("ERR:", 0) == 0)
-                    out = "{\"error\":" + jesc(raw.c_str() + 4) + "}";
-                else if (raw.rfind("OK:", 0) == 0)
-                    out = "{\"result\":" + jesc(raw.c_str() + 3) + "}";
-                else
-                    out = "{\"result\":" + jesc(raw.c_str()) + "}";
-            }
+        size_t n = 0;
+        const char* r = fp_tolstring(L, -1, &n);
+        if (r && n) {
+            std::string raw(r, n);
+            if (raw.rfind("ERR:", 0) == 0)
+                out = "{\"error\":" + jesc(raw.c_str() + 4) + "}";
+            else if (raw.rfind("OK:", 0) == 0)
+                out = "{\"result\":" + jesc(raw.c_str() + 3) + "}";
+            else
+                out = "{\"result\":" + jesc(raw.c_str()) + "}";
         }
-        static auto f_settop = (void (*)(lua_State*, int))nullptr;
-        if (!f_settop) f_settop = (void (*)(lua_State*, int))dlsym(RTLD_DEFAULT, "lua_settop");
-        if (f_settop) f_settop(L, -2);
+        fp_settop(L, -2);
     }
     if (out.empty()) out = "{\"error\":\"no result\"}";
     { std::lock_guard<std::mutex> lk(g_result_mu); g_result_id = job.id; g_result = std::move(out); }
@@ -270,6 +299,21 @@ static inline void remember_l(lua_State* L) {
     lua_State* e = nullptr;
     g_L.compare_exchange_strong(e, L);
 }
+
+// Hook luaB_pcall directly (safe — proper function, not a BL target)
+static luaB_fn_t orig_luaB_pcall = nullptr;
+static int hk_luaB_pcall(lua_State* L) {
+    remember_l(L);
+    run_pending(L);
+    return orig_luaB_pcall(L);
+}
+
+static luaB_fn_t orig_luaB_load = nullptr;
+static int hk_luaB_load(lua_State* L) {
+    remember_l(L);
+    return orig_luaB_load(L);
+}
+
 static int hk_loadbuffer(lua_State* L, const char* b, size_t n, const char* nm) {
     remember_l(L); return orig_load(L, b, n, nm);
 }
@@ -376,10 +420,11 @@ static void handle_client(int cfd) {
     if (g && path == "/status") {
         char sb[512];
         snprintf(sb, sizeof sb,
-            "{\"luaState\":%s,\"evalReady\":%s,\"loadbuffer\":\"%p\",\"loadbufferx\":\"%p\","
-            "\"pcall\":\"%p\",\"pcallk\":\"%p\"}",
+            "{\"luaState\":%s,\"evalReady\":%s,\"loadbufferx\":\"%p\","
+            "\"pcallk\":\"%p\",\"luaB_pcall\":\"%p\",\"tolstring\":\"%p\"}",
             g_L.load() ? "true" : "false", eval_ready() ? "true" : "false",
-            (void*)orig_load, (void*)orig_loadx, (void*)orig_pcall, (void*)orig_pcallk);
+            (void*)orig_loadx, (void*)orig_pcallk,
+            (void*)orig_luaB_pcall, (void*)fp_tolstring);
         reply(cfd, 200, sb); close(cfd); return;
     }
     if (p && path == "/v1.0/lua") {
@@ -392,7 +437,7 @@ static void handle_client(int cfd) {
 
 static void server_thread() {
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) { logline("socket fail"); return; }
+    if (s < 0) return;
     int yes = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(kPort); a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s, (sockaddr*)&a, sizeof a) != 0) { logline("bind fail"); close(s); return; }
@@ -405,7 +450,7 @@ static void server_thread() {
     }
 }
 
-// ============ hooks install — dlsym first, find_reg fallback ============
+// ============ hooks install ============
 static bool can_patch(void* addr) {
     if (!addr) return false;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
@@ -427,54 +472,96 @@ static void install_hk(const char* nm, void* tg, void* rp, void** ori) {
     if (rc != 0) *ori = nullptr;
 }
 
-static void try_hooks() {
-    // 1. dlsym path (fast — works if exports present)
-    void* l = dlsym(RTLD_DEFAULT, "luaL_loadbuffer");
-    void* lx = dlsym(RTLD_DEFAULT, "luaL_loadbufferx");
-    void* pc = dlsym(RTLD_DEFAULT, "lua_pcall");
-    void* pck = dlsym(RTLD_DEFAULT, "lua_pcallk");
-    if (l && !orig_load) install_hk("luaL_loadbuffer", l, (void*)hk_loadbuffer, (void**)&orig_load);
-    if (lx && !orig_loadx) install_hk("luaL_loadbufferx", lx, (void*)hk_loadbufferx, (void**)&orig_loadx);
-    if (pc && !orig_pcall) install_hk("lua_pcall", pc, (void*)hk_pcall, (void**)&orig_pcall);
-    if (pck && !orig_pcallk) install_hk("lua_pcallk", pck, (void*)hk_pcallk, (void**)&orig_pcallk);
-
-    // 2. find_reg fallback (dlsym returns 0 on stripped main binary)
-    if (!orig_pcallk && !orig_pcall) {
-        uintptr_t fn = find_reg("pcall");
-        if (fn) {
-            uintptr_t tgt = first_bl(fn);
-            char b[128]; snprintf(b, sizeof b, "find_reg(pcall)=%lx -> BL=%lx",
-                                   (unsigned long)fn, (unsigned long)tgt);
-            logline(b);
-            if (tgt) install_hk("lua_pcallk(fr)", (void*)tgt, (void*)hk_pcallk, (void**)&orig_pcallk);
-        }
+static void try_api_symbols() {
+    // Find API functions via nlist
+    if (!orig_loadx) {
+        void* p = find_api("luaL_loadbufferx");
+        if (p) { orig_loadx = (luaL_loadbufferx_t)p; logline("api luaL_loadbufferx found"); }
     }
-    if (!orig_loadx && !orig_load) {
-        uintptr_t fn = find_reg("loadstring");
-        if (!fn) fn = find_reg("load");
-        if (fn) {
-            uintptr_t tgt = first_bl(fn);
-            char b[128]; snprintf(b, sizeof b, "find_reg(load)=%lx -> BL=%lx",
-                                   (unsigned long)fn, (unsigned long)tgt);
-            logline(b);
-            if (tgt) install_hk("luaL_loadbufferx(fr)", (void*)tgt, (void*)hk_loadbufferx, (void**)&orig_loadx);
-        }
+    if (!orig_load) {
+        void* p = find_api("luaL_loadbuffer");
+        if (p) { orig_load = (luaL_loadbuffer_t)p; logline("api luaL_loadbuffer found"); }
+    }
+    if (!orig_pcallk) {
+        void* p = find_api("lua_pcallk");
+        if (p) { orig_pcallk = (lua_pcallk_t)p; logline("api lua_pcallk found"); }
+    }
+    if (!orig_pcall) {
+        void* p = find_api("lua_pcall");
+        if (p) { orig_pcall = (lua_pcall_t)p; logline("api lua_pcall found"); }
+    }
+    if (!fp_tolstring) {
+        void* p = find_api("lua_tolstring");
+        if (p) { fp_tolstring = (lua_tolstring_t)p; logline("api lua_tolstring found"); }
+    }
+    if (!fp_settop) {
+        void* p = find_api("lua_settop");
+        if (p) { fp_settop = (lua_settop_t)p; logline("api lua_settop found"); }
+    }
+    if (!fp_gettop) {
+        void* p = find_api("lua_gettop");
+        if (p) { fp_gettop = (lua_gettop_t)p; logline("api lua_gettop found"); }
     }
 }
 
-// ============ init — identical to working original ============
-static std::atomic<bool> g_scan_done{false};
+static void try_hook_luaB() {
+    // Hook luaB_pcall directly (proper function via find_reg)
+    if (!orig_luaB_pcall) {
+        uintptr_t fn = find_reg("pcall");
+        char b[128]; snprintf(b, sizeof b, "find_reg(pcall)=%lx", (unsigned long)fn);
+        logline(b);
+        if (fn) install_hk("luaB_pcall", (void*)fn, (void*)hk_luaB_pcall, (void**)&orig_luaB_pcall);
+    }
+    // Hook luaB_load directly
+    if (!orig_luaB_load) {
+        uintptr_t fn = find_reg("load");
+        if (!fn) fn = find_reg("loadstring");
+        char b[128]; snprintf(b, sizeof b, "find_reg(load)=%lx", (unsigned long)fn);
+        logline(b);
+        if (fn) install_hk("luaB_load", (void*)fn, (void*)hk_luaB_load, (void**)&orig_luaB_load);
+    }
+}
+
+static void try_direct_hooks() {
+    // Also try direct dlsym hooks as backup
+    if (!orig_load) {
+        void* p = dlsym(RTLD_DEFAULT, "luaL_loadbuffer");
+        if (p) install_hk("luaL_loadbuffer", p, (void*)hk_loadbuffer, (void**)&orig_load);
+    }
+    if (!orig_loadx) {
+        void* p = dlsym(RTLD_DEFAULT, "luaL_loadbufferx");
+        if (p) install_hk("luaL_loadbufferx", p, (void*)hk_loadbufferx, (void**)&orig_loadx);
+    }
+    if (!orig_pcall) {
+        void* p = dlsym(RTLD_DEFAULT, "lua_pcall");
+        if (p) install_hk("lua_pcall", p, (void*)hk_pcall, (void**)&orig_pcall);
+    }
+    if (!orig_pcallk) {
+        void* p = dlsym(RTLD_DEFAULT, "lua_pcallk");
+        if (p) install_hk("lua_pcallk", p, (void*)hk_pcallk, (void**)&orig_pcallk);
+    }
+}
+
+static std::atomic<bool> g_first_scan{true};
 
 static void* init_thread(void*) {
-    sleep(3);
-    logline("late_init start");
+    logline("=== init_thread started ===");
+    sleep(15);
+    logline("=== alive at 15s ===");
     std::thread(server_thread).detach();
-    for (int i = 0; i < 30; ++i) {
-        if (!eval_ready()) try_hooks();
-        if (eval_ready()) { logline("hooks ready"); break; }
+    logline("=== server up ===");
+
+    for (int i = 0; i < 60; ++i) {
+        try_api_symbols();
+        try_hook_luaB();
+        try_direct_hooks();
+        if (eval_ready() && (orig_luaB_pcall || g_L.load())) {
+            logline("=== hooks ready ===");
+            break;
+        }
         sleep(1);
     }
-    if (!eval_ready()) logline("hooks not ready after 30s");
+    if (!eval_ready()) logline("=== hooks never installed ===");
     return nullptr;
 }
 
