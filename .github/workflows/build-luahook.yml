@@ -3,9 +3,14 @@ on:
   push:
   workflow_dispatch:
 
+concurrency:
+  group: build-luahook-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +59,11 @@ jobs:
           codesign -dv --verbose=4 luahook.dylib || true
           file luahook.dylib
           otool -L luahook.dylib
-          nm -u luahook.dylib | grep -i dobby && exit 1 || true
+
+          if nm -u luahook.dylib | grep -iq dobby; then
+            echo "ERROR: Dobby symbols undefined"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
