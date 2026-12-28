@@ -191,7 +191,8 @@ static inline uintptr_t bl_tgt(uintptr_t pc, uint32_t i) {
 
 static void dump_bl(uintptr_t fn, const char* tag) {
     if (fn < g_m.text_lo || fn >= g_m.text_hi) return;
-    uintptr_t lim = std::min(fn + 200ULL * 4, g_m.text_hi);
+    uintptr_t lim = fn + (uintptr_t)800;
+    if (lim > g_m.text_hi) lim = g_m.text_hi;
     logline(std::string("BL from ") + tag + " @" + std::to_string((unsigned long long)fn));
     for (uintptr_t pc = fn; pc + 4 <= lim; pc += 4) {
         uint32_t i = *(uint32_t*)pc;
@@ -322,7 +323,7 @@ static int hk_pcallk(lua_State* L, int a, int r, int e, intptr_t c, void* k) {
     remember_l(L); run_pending(L); return orig_pcallk(L, a, r, e, c, k);
 }
 
-// ---- JSON/HTTP (unchanged) -------------------------------------------------
+// ---- JSON/HTTP -------------------------------------------------------------
 
 static std::string unesc(const std::string& in, size_t pos) {
     std::string o;
