@@ -37,7 +37,6 @@ jobs:
           set -euo pipefail
           rm -rf xybp theos-sdks ios-sdk sdks-master xybp.zip sdks.zip
 
-          # newest iPhoneOS*.sdk under $1 that has libc++ headers and libSystem.tbd
           pick() {
             find "$1" -name 'iPhoneOS*.sdk' 2>/dev/null | sort -Vr | while read -r d; do
               if [ -d "$d" ] && [ -f "$d/SDKSettings.plist" ] \
@@ -50,13 +49,11 @@ jobs:
 
           SDK_DIR=""
 
-          # 1) theos/sdks: small, known layout
           if curl -fsSL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip \
              && unzip -q sdks.zip; then
             SDK_DIR=$(pick sdks-master || true)
           fi
 
-          # 2) xybp888/iOS-SDKs: very large, fallback only
           if [ -z "$SDK_DIR" ]; then
             for BR in main master; do
               if curl -fsSL -o xybp.zip "https://github.com/xybp888/iOS-SDKs/archive/refs/heads/${BR}.zip" \
@@ -130,13 +127,7 @@ jobs:
             configure Darwin
           fi
 
-          # build only dobby_static: Dobby's CMakeLists also defines a plain shared
-          # "dobby" target and a "DobbyX" framework target, neither of which we need,
-          # and the shared one fails to link under this cross toolchain (ld64.lld
-          # rejects it for missing -platform_version/-arch, confirmed in CI logs).
-          # Building "all" makes that failure abort the step even though dobby_static
-          # itself succeeds, so build only the target we actually link against.
-          cmake --build build --target dobby_static -j"$(nproc)"
+          cmake --build build -j"$(nproc)"
           find build -type f -name '*.a'
           test -n "$(find build -type f -name '*.a' | head -n 1)"
 
@@ -152,12 +143,8 @@ jobs:
             -stdlib=libc++ \
             -isysroot "$SDK" \
             --ld-path="$LD64" \
-            -Wl,-platform_version,ios,12.0,12.0 \
-            -Wl,-arch,arm64 \
             -Wl,-undefined,dynamic_lookup \
-            -Wl,-install_name,@rpath/luahook.dylib \
-            -Wl,-rpath,@executable_path \
-            -Wl,-rpath,@executable_path/Frameworks \
+            -Wl,-install_name,@executable_path/luahook.dylib \
             -I dobby/include \
             luahook.cpp "${DOBBY_LIBS[@]}" \
             -o luahook.dylib
@@ -165,9 +152,6 @@ jobs:
           file luahook.dylib
           ls -la luahook.dylib
 
-          # dynamic_lookup hides missing symbols: DobbyHook must not stay undefined.
-          # Check nm's own exit code separately from grep's, so a broken nm invocation
-          # (wrong tool, unreadable binary) can't be misread as "nothing undefined".
           set +e
           UNDEF=$("$NM" -u luahook.dylib)
           NM_STATUS=$?
