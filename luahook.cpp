@@ -1,13 +1,16 @@
 // luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
-// Reg-table pointer swap only. No DobbyHook, no code modification.
-// Eval inside hk_pcall/hk_type/hk_tostring via luaB_pcall(luaB_load,...) then luaB_pcall(chunk).
+// Resolution: cstring/data xref scan (binary has no exported Lua symbols, confirmed).
+// Hooking: DobbyHook inline/trampoline on the resolved code address, NOT a reg-table
+// pointer swap. A table overwrite only changes what a FUTURE global lookup returns;
+// luaopen_base already ran at process start and most scripts do
+// `local pcall, type = pcall, type` once and reuse the upvalue forever, so a table
+// swap never reaches those callers. An inline hook patches the function's own code,
+// so every caller hits it regardless of how they got the pointer.
 // HTTP 0.0.0.0:8765. Logs to Documents/luahook.log.
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
-#include <mach/mach.h>
-#include <mach/vm_map.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -29,6 +32,8 @@
 #include <deque>
 #include <chrono>
 
+extern "C" int DobbyHook(void* address, void* replace, void** origin);
+
 using lua_State = void;
 typedef int (*lua_CFunction_t)(lua_State*);
 
@@ -37,7 +42,11 @@ static constexpr size_t kMaxHeader = 64 * 1024;
 static constexpr size_t kMaxBody = 1 << 20;
 static constexpr int kEvalTimeoutSec = 5;
 
-static constexpr size_t OFF_TOP = 16;   // lua_State.top (5.3/5.4 64-bit)
+// Unverified on this build: taken from stock Lua 5.3/5.4 64-bit struct layout,
+// not confirmed against PUBG Mobile's actual lua_State. If eval silently corrupts
+// the stack or crashes, this is the first thing to re-derive from ReClass against
+// a live lua_State pointer (g_L, logged in /status) rather than trust as given.
+static constexpr size_t OFF_TOP = 16;   // lua_State.top
 static constexpr size_t OFF_CI  = 32;   // lua_State.ci
 
 static std::atomic<lua_State*> g_L{nullptr};
@@ -144,7 +153,10 @@ static uintptr_t find_cstr(const char* s) {
     return 0;
 }
 
-static uintptr_t find_reg_field(const char* name, uintptr_t* out_fn = nullptr) {
+// Finds the {name_cstr_ptr, function_ptr} pair in a luaL_Reg-style static array and
+// returns the FUNCTION ADDRESS (in __text), not the array slot. The array slot is
+// only read once at VM startup (see file header) so it is not a hookable location.
+static uintptr_t find_reg_fn(const char* name) {
     uintptr_t str = find_cstr(name);
     if (!str) return 0;
     uintptr_t target = strip_pac(str);
@@ -154,42 +166,11 @@ static uintptr_t find_reg_field(const char* name, uintptr_t* out_fn = nullptr) {
             uintptr_t v = *(uintptr_t*)p;
             if (v == target || strip_pac(v) == target) {
                 uintptr_t fn = strip_pac(*(uintptr_t*)(p + 8));
-                if (fn >= g_text_lo && fn < g_text_hi) {
-                    if (out_fn) *out_fn = fn;
-                    return p + 8;
-                }
+                if (fn >= g_text_lo && fn < g_text_hi) return fn;
             }
         }
     }
     return 0;
-}
-
-// ---- reg-table patch ----
-
-static bool make_writable(void* addr, size_t len) {
-    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
-    uintptr_t end = ((uintptr_t)addr + len + getpagesize() - 1) & ~(uintptr_t)(getpagesize() - 1);
-    vm_size_t sz = (vm_size_t)(end - page);
-    kern_return_t kr = vm_protect(mach_task_self(), page, sz, false,
-                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    return kr == KERN_SUCCESS;
-}
-
-static void patch_reg_field(const char* name, void* new_fn, lua_CFunction_t* out_orig) {
-    uintptr_t fn = 0;
-    uintptr_t field = find_reg_field(name, &fn);
-    if (!field) { logline(std::string("reg ") + name + " not found"); return; }
-    if (out_orig) *out_orig = (lua_CFunction_t)strip_pac(fn);
-    if (!make_writable((void*)field, 8)) {
-        logline(std::string("reg ") + name + " cannot write");
-        return;
-    }
-    uintptr_t nv = strip_pac((uintptr_t)new_fn);
-    *(uintptr_t*)field = nv;
-    char b[200];
-    snprintf(b, sizeof b, "reg %s field=%lx orig=%lx -> %lx",
-             name, (unsigned long)field, (unsigned long)fn, (unsigned long)nv);
-    logline(b);
 }
 
 // ---- TValue / TString ----
@@ -247,6 +228,12 @@ static std::string tv_str(const LuaTV* tv) {
 }
 
 // ---- eval ----
+// Unverified in-game: this reuses the currently-executing call's own CallInfo frame
+// to splice in a nested pcall(load(code), ...) rather than going through a fresh
+// luaD_precall, on the assumption that's safe for this Lua build. Confirm via a
+// real /v1.0/lua round trip; if results come back corrupted or the game crashes
+// specifically while a request is queued, this is the function to re-check first,
+// not the hook mechanism below.
 
 static void run_pending_eval(lua_State* L) {
     if (g_pending.load() == 0 || !L) return;
@@ -320,7 +307,6 @@ static void run_pending_eval(lua_State* L) {
                                     : "{\"error\":" + jesc(s.c_str()) + "}";
                 }
             } else if (r2 == 1) {
-                // chunk returns nothing
                 out = "{\"result\":\"\"}";
             } else {
                 out = "{\"error\":\"pcall2 r=" + std::to_string(r2) + "\"}";
@@ -347,6 +333,10 @@ static void run_pending_eval(lua_State* L) {
 }
 
 // ---- hooks ----
+// Each hk_* runs first, then falls through to the ORIGINAL function via the
+// trampoline Dobby handed back in g_orig_*. That trampoline is unaffected by our
+// own patch, so calling it here (both as the fallthrough and, for pcall/load,
+// as the implementation driving run_pending_eval above) cannot recurse into hk_*.
 
 static int hk_pcall(lua_State* L) {
     lua_State* e = nullptr; g_L.compare_exchange_strong(e, L);
@@ -490,13 +480,30 @@ static void server_thread() {
 
 // ---- setup ----
 
+static void hook_one(const char* name, void* replace, lua_CFunction_t* out_orig) {
+    uintptr_t fn = find_reg_fn(name);
+    if (!fn) { logline(std::string("resolve ") + name + " failed, not found via xref scan"); return; }
+    void* orig = nullptr;
+    int rc = DobbyHook((void*)fn, replace, &orig);
+    if (rc != 0 || !orig) {
+        char b[160];
+        snprintf(b, sizeof b, "DobbyHook %s failed rc=%d fn=%lx", name, rc, (unsigned long)fn);
+        logline(b);
+        return;
+    }
+    *out_orig = (lua_CFunction_t)orig;
+    char b[160];
+    snprintf(b, sizeof b, "hook %s fn=%lx trampoline=%p", name, (unsigned long)fn, orig);
+    logline(b);
+}
+
 static void try_setup() {
     init_main();
     if (!g_text_lo) return;
-    if (!g_orig_pcall)     patch_reg_field("pcall",     (void*)hk_pcall,     &g_orig_pcall);
-    if (!g_orig_type)      patch_reg_field("type",      (void*)hk_type,      &g_orig_type);
-    if (!g_orig_tostring)  patch_reg_field("tostring",  (void*)hk_tostring,  &g_orig_tostring);
-    if (!g_orig_load)      patch_reg_field("load",      (void*)hk_load,      &g_orig_load);
+    if (!g_orig_pcall)     hook_one("pcall",     (void*)hk_pcall,     &g_orig_pcall);
+    if (!g_orig_type)      hook_one("type",      (void*)hk_type,      &g_orig_type);
+    if (!g_orig_tostring)  hook_one("tostring",  (void*)hk_tostring,  &g_orig_tostring);
+    if (!g_orig_load)      hook_one("load",      (void*)hk_load,      &g_orig_load);
     if (eval_ready()) logline("eval ready");
 }
 
