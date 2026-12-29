@@ -1,5 +1,7 @@
-// luahook.cpp — patch_reg approach + disassembly to find raw lua_pcallk & luaL_loadbufferx
-// LAN HTTP on 0.0.0.0:8765. Logs to Documents/luahook.log.
+// luahook.cpp — iOS dylib: local Lua host for PUBG Mobile
+// Reg-table pointer swap only. No DobbyHook, no code modification.
+// Eval inside hk_pcall/hk_type/hk_tostring via luaB_pcall(luaB_load,...) then luaB_pcall(chunk).
+// HTTP 0.0.0.0:8765. Logs to Documents/luahook.log.
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -27,11 +29,7 @@
 #include <deque>
 #include <chrono>
 
-extern "C" int DobbyHook(void* address, void* replace, void** origin);
-
 using lua_State = void;
-typedef int (*luaL_loadbufferx_t)(lua_State*, const char*, size_t, const char*, const char*);
-typedef int (*lua_pcallk_t)(lua_State*, int, int, int, intptr_t, void*);
 typedef int (*lua_CFunction_t)(lua_State*);
 
 static constexpr uint16_t kPort = 8765;
@@ -39,12 +37,14 @@ static constexpr size_t kMaxHeader = 64 * 1024;
 static constexpr size_t kMaxBody = 1 << 20;
 static constexpr int kEvalTimeoutSec = 5;
 
+static constexpr size_t OFF_TOP = 16;   // lua_State.top (5.3/5.4 64-bit)
+static constexpr size_t OFF_CI  = 32;   // lua_State.ci
+
 static std::atomic<lua_State*> g_L{nullptr};
-static luaL_loadbufferx_t orig_loadx = nullptr;
-static lua_pcallk_t orig_pcallk = nullptr;
-static lua_CFunction_t orig_luaB_pcall = nullptr;
-static lua_CFunction_t orig_luaB_load = nullptr;
-static uintptr_t g_pcall_field_addr = 0;
+static lua_CFunction_t g_orig_pcall = nullptr;
+static lua_CFunction_t g_orig_type  = nullptr;
+static lua_CFunction_t g_orig_tostring = nullptr;
+static lua_CFunction_t g_orig_load  = nullptr;
 
 struct Job { uint64_t id; std::string code; };
 static std::mutex g_queue_mu, g_result_mu, g_req_mu;
@@ -62,6 +62,7 @@ static void logline(const std::string& s) {
     FILE* f = fopen(p.c_str(), "a");
     if (f) { fprintf(f, "%s\n", s.c_str()); fclose(f); }
 }
+
 static std::string jesc(const char* s) {
     std::string o = "\"";
     if (!s) { o += "\""; return o; }
@@ -77,12 +78,13 @@ static std::string jesc(const char* s) {
                 else o += (char)*p;
         }
     }
-    o += "\""; return o;
+    o += "\"";
+    return o;
 }
+
 static inline uintptr_t strip_pac(uintptr_t p) { return p & 0x0000FFFFFFFFFFFFULL; }
 
-// ---- main image bounds ----------------------------------------------------
-
+// ---- main image bounds ----
 static uintptr_t g_text_lo = 0, g_text_hi = 0;
 static uintptr_t g_cstr_lo = 0, g_cstr_hi = 0;
 struct SegR { uintptr_t lo, hi; };
@@ -118,7 +120,7 @@ static void init_main() {
         cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
     }
     char buf[200];
-    snprintf(buf, sizeof buf, "main text=%lx-%lx cstr=%lx-%lx data_n=%zu",
+    snprintf(buf, sizeof buf, "main text=%lx-%lx cstr=%lx-%lx data=%zu",
              (unsigned long)g_text_lo, (unsigned long)g_text_hi,
              (unsigned long)g_cstr_lo, (unsigned long)g_cstr_hi, g_data.size());
     logline(buf);
@@ -154,7 +156,7 @@ static uintptr_t find_reg_field(const char* name, uintptr_t* out_fn = nullptr) {
                 uintptr_t fn = strip_pac(*(uintptr_t*)(p + 8));
                 if (fn >= g_text_lo && fn < g_text_hi) {
                     if (out_fn) *out_fn = fn;
-                    return p + 8;  // address of func field
+                    return p + 8;
                 }
             }
         }
@@ -162,128 +164,93 @@ static uintptr_t find_reg_field(const char* name, uintptr_t* out_fn = nullptr) {
     return 0;
 }
 
-// ---- disassembly helpers -------------------------------------------------
+// ---- reg-table patch ----
 
-static inline bool is_bl(uint32_t i) { return (i & 0xFC000000) == 0x94000000; }
-static inline uintptr_t bl_tgt(uintptr_t pc, uint32_t i) {
-    int32_t imm = (int32_t)(i << 6) >> 6;
-    return pc + (int64_t)imm * 4;
+static bool make_writable(void* addr, size_t len) {
+    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
+    uintptr_t end = ((uintptr_t)addr + len + getpagesize() - 1) & ~(uintptr_t)(getpagesize() - 1);
+    vm_size_t sz = (vm_size_t)(end - page);
+    kern_return_t kr = vm_protect(mach_task_self(), page, sz, false,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    return kr == KERN_SUCCESS;
 }
-static inline bool is_adrp(uint32_t i) { return (i & 0x9F000000) == 0x90000000; }
-static inline int adrp_reg(uint32_t i) { return i & 0x1F; }
 
-static uintptr_t find_pcallk_in_luaB_pcall(uintptr_t luaB_pcall) {
-    if (luaB_pcall < g_text_lo || luaB_pcall >= g_text_hi) return 0;
-    uintptr_t lim = luaB_pcall + (uintptr_t)200 * 4;
-    if (lim > g_text_hi) lim = g_text_hi;
-    for (uintptr_t pc = luaB_pcall; pc + 4 <= lim; pc += 4) {
-        uint32_t insn = *(uint32_t*)pc;
-        if (!is_bl(insn)) continue;
-        // Check previous 4 instructions for adrp x5 (k function pointer arg)
-        bool found_x5 = false;
-        for (int k = 1; k <= 4; k++) {
-            uintptr_t p2 = pc - (uintptr_t)k * 4;
-            if (p2 < luaB_pcall) break;
-            uint32_t i2 = *(uint32_t*)p2;
-            if (is_adrp(i2) && adrp_reg(i2) == 5) { found_x5 = true; break; }
-        }
-        if (found_x5) {
-            uintptr_t t = bl_tgt(pc, insn);
-            if (t >= g_text_lo && t < g_text_hi) return t;
-        }
+static void patch_reg_field(const char* name, void* new_fn, lua_CFunction_t* out_orig) {
+    uintptr_t fn = 0;
+    uintptr_t field = find_reg_field(name, &fn);
+    if (!field) { logline(std::string("reg ") + name + " not found"); return; }
+    if (out_orig) *out_orig = (lua_CFunction_t)strip_pac(fn);
+    if (!make_writable((void*)field, 8)) {
+        logline(std::string("reg ") + name + " cannot write");
+        return;
     }
-    return 0;
+    uintptr_t nv = strip_pac((uintptr_t)new_fn);
+    *(uintptr_t*)field = nv;
+    char b[200];
+    snprintf(b, sizeof b, "reg %s field=%lx orig=%lx -> %lx",
+             name, (unsigned long)field, (unsigned long)fn, (unsigned long)nv);
+    logline(b);
 }
 
-static int count_insns(uintptr_t fn, int cap) {
-    int c = 0;
-    for (uintptr_t p = fn; p < g_text_hi && c < cap; p += 4) {
-        uint32_t i = *(uint32_t*)p;
-        c++;
-        if (i == 0xD65F03C0) break;  // RET
-    }
-    return c;
+// ---- TValue / TString ----
+
+struct LuaTV { uint64_t val; uint64_t tt; };
+
+static void* get_top(lua_State* L) { return *(void**)((char*)L + OFF_TOP); }
+static void set_top(lua_State* L, void* t) { *(void**)((char*)L + OFF_TOP) = t; }
+
+static void push_lstring(lua_State* L, const char* s, size_t len) {
+    char* ts = (char*)malloc(24 + len + 1);
+    if (!ts) return;
+    memset(ts, 0, 24);
+    ts[8] = 20;                                  // tt = LUA_VLNGSTR
+    ts[9] = 0;                                   // marked = white
+    *(uint64_t*)(ts + 16) = (uint64_t)len;       // u.lnglen
+    memcpy(ts + 24, s, len);
+    ts[24 + len] = 0;
+    void* top = get_top(L);
+    LuaTV* tv = (LuaTV*)top;
+    tv->val = (uint64_t)(uintptr_t)ts;
+    tv->tt = 20;
+    set_top(L, (char*)top + 16);
 }
 
-static uintptr_t find_loadx_in_luaB_load(uintptr_t luaB_load) {
-    if (luaB_load < g_text_lo || luaB_load >= g_text_hi) return 0;
-    uintptr_t lim = luaB_load + (uintptr_t)300 * 4;
-    if (lim > g_text_hi) lim = g_text_hi;
-    std::vector<std::pair<uintptr_t, int>> cands;
-    for (uintptr_t pc = luaB_load; pc + 4 <= lim; pc += 4) {
-        uint32_t insn = *(uint32_t*)pc;
-        if (!is_bl(insn)) continue;
-        uintptr_t t = bl_tgt(pc, insn);
-        if (t < g_text_lo || t >= g_text_hi) continue;
-        int sz = count_insns(t, 200);
-        cands.push_back({t, sz});
-    }
-    logline("luaB_load BLs:");
-    for (auto& p : cands) {
-        char b[80]; snprintf(b, sizeof b, "  t=%lx size=%d", (unsigned long)p.first, p.second);
-        logline(b);
-    }
-    // luaL_loadbufferx is a small wrapper (~15-40 insns). Pick the first target with size 15-80.
-    for (auto& p : cands) {
-        if (p.second >= 15 && p.second <= 80) return p.first;
-    }
-    return 0;
+static void push_nil(lua_State* L) {
+    void* top = get_top(L);
+    ((LuaTV*)top)->val = 0;
+    ((LuaTV*)top)->tt = 0;
+    set_top(L, (char*)top + 16);
 }
 
-// ---- hooks ---------------------------------------------------------------
-
-static inline void remember_l(lua_State* L) {
-    lua_State* e = nullptr;
-    g_L.compare_exchange_strong(e, L);
-}
-static int hk_pcallk(lua_State* L, int a, int r, int e, intptr_t c, void* k);
-static int hk_loadx(lua_State* L, const char* b, size_t n, const char* nm, const char* md);
-
-static void run_pending_eval(lua_State* L);
-
-static int hk_loadx(lua_State* L, const char* b, size_t n, const char* nm, const char* md) {
-    remember_l(L);
-    return orig_loadx(L, b, n, nm, md);
-}
-static int hk_pcallk(lua_State* L, int a, int r, int e, intptr_t c, void* k) {
-    remember_l(L);
-    run_pending_eval(L);
-    return orig_pcallk(L, a, r, e, c, k);
+static void push_light_cfunc(lua_State* L, void* fn) {
+    void* top = get_top(L);
+    ((LuaTV*)top)->val = (uint64_t)(uintptr_t)fn;
+    ((LuaTV*)top)->tt = 22;                      // LUA_TLCF
+    set_top(L, (char*)top + 16);
 }
 
-// ---- eval ---------------------------------------------------------------
-
-static std::string read_top_string(lua_State* L) {
-    // lua_State top offset 16 on 64-bit Lua 5.3/5.4; fallback 24 if empty
-    for (int top_off : {16, 24}) {
-        void* top = *(void**)((char*)L + top_off);
-        if (!top) continue;
-        char* tv = (char*)top - 16;
-        uint8_t tt = *(uint8_t*)(tv + 8);
-        uint8_t tt_clean = tt & 0x0F;
-        if (tt_clean != 4) continue;  // not LUA_TSTRING
-        void* ts = *(void**)tv;
-        if (!ts) continue;
-        for (int str_off : {24, 32}) {
-            char* c = (char*)ts + str_off;
-            // sanity: printable ASCII
-            bool ok = true;
-            size_t n = 0;
-            for (size_t i = 0; i < 256; i++) {
-                unsigned char ch = (unsigned char)c[i];
-                if (ch == 0) { n = i; break; }
-                if (ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') { ok = false; break; }
-            }
-            if (ok && n > 0) return std::string(c, n);
-        }
-    }
-    return "";
+static void push_copy(lua_State* L, const LuaTV* tv) {
+    void* top = get_top(L);
+    *(LuaTV*)top = *tv;
+    set_top(L, (char*)top + 16);
 }
 
-static bool eval_ready() { return orig_loadx && orig_pcallk; }
+static bool tv_is_str(const LuaTV* tv) { return ((uint8_t)(tv->tt & 0xFF) & 0x0F) == 4; }
+static bool tv_is_fn(const LuaTV* tv)  { return ((uint8_t)(tv->tt & 0xFF) & 0x0F) == 6; }
+static bool tv_is_bool(const LuaTV* tv){ return ((uint8_t)(tv->tt & 0xFF) & 0x0F) == 1; }
+
+static std::string tv_str(const LuaTV* tv) {
+    if (!tv_is_str(tv) || !tv->val) return "";
+    char* c = (char*)(uintptr_t)tv->val + 24;
+    size_t n = strnlen(c, 4096);
+    return std::string(c, n);
+}
+
+// ---- eval ----
 
 static void run_pending_eval(lua_State* L) {
-    if (g_pending.load() == 0 || !L || !eval_ready()) return;
+    if (g_pending.load() == 0 || !L) return;
+    if (!g_orig_pcall || !g_orig_load) return;
     if (g_in_eval.exchange(true)) return;
 
     Job job{0, std::string()};
@@ -299,45 +266,110 @@ static void run_pending_eval(lua_State* L) {
     }
     if (!have) { g_in_eval = false; return; }
 
-    // Wrap the code in a function so `return X` works cleanly
     std::string wrapped =
-        "local _f=function(...)\n" + job.code + "\nend\n"
-        "local _ok,_r=pcall(_f)\n"
-        "if _ok then\n"
-        "  if _r==nil then return \"OK:nil\" end\n"
-        "  return \"OK:\"..tostring(_r)\n"
-        "else\n"
-        "  return \"ERR:\"..tostring(_r)\n"
-        "end";
+        "local _ok,_r = pcall(function(...)\n" + job.code + "\nend)\n"
+        "if _ok then return \"OK:\"..tostring(_r) else return \"ERR:\"..tostring(_r) end";
+
+    void* ci = *(void**)((char*)L + OFF_CI);
+    void* ci_func = ci ? *(void**)ci : nullptr;
+    void* saved_top = get_top(L);
+
+    size_t arg_bytes = 0;
+    char* arg_buf = nullptr;
+    if (ci_func && saved_top > (char*)ci_func + 16) {
+        arg_bytes = (size_t)((char*)saved_top - ((char*)ci_func + 16));
+        arg_buf = (char*)malloc(arg_bytes);
+        if (arg_buf) memcpy(arg_buf, (char*)ci_func + 16, arg_bytes);
+    }
+
+    set_top(L, ci_func ? (char*)ci_func + 16 : (char*)saved_top);
+
+    // luaB_pcall(luaB_load, code, name, mode, env)
+    push_light_cfunc(L, (void*)g_orig_load);
+    push_lstring(L, wrapped.c_str(), wrapped.size());
+    push_lstring(L, "=injected", 9);
+    push_lstring(L, "t", 1);
+    push_nil(L);
 
     std::string out;
-    int r1 = orig_loadx(L, wrapped.c_str(), wrapped.size(), "=injected", nullptr);
-    if (r1 != 0) {
-        std::string err = read_top_string(L);
-        if (err.empty()) err = "load failed";
-        out = "{\"error\":" + jesc(err.c_str()) + "}";
-    } else {
-        int r2 = orig_pcallk(L, 0, 1, 0, 0, nullptr);
-        if (r2 != 0) {
-            std::string err = read_top_string(L);
-            if (err.empty()) err = "pcall failed";
-            out = "{\"error\":" + jesc(err.c_str()) + "}";
+    int r1 = g_orig_pcall(L);
+    void* top1 = get_top(L);
+
+    if (r1 >= 2) {
+        LuaTV* tv_true  = (LuaTV*)((char*)top1 - 32);
+        LuaTV* tv_chunk = (LuaTV*)((char*)top1 - 16);
+        bool ok = tv_is_bool(tv_true) && tv_true->val != 0;
+        if (ok && tv_is_fn(tv_chunk)) {
+            LuaTV cpy = *tv_chunk;
+            set_top(L, (char*)top1 - 32);
+            push_copy(L, &cpy);
+
+            int r2 = g_orig_pcall(L);
+            void* top2 = get_top(L);
+            if (r2 >= 2) {
+                LuaTV* t2_true = (LuaTV*)((char*)top2 - 32);
+                LuaTV* t2_res  = (LuaTV*)((char*)top2 - 16);
+                bool ok2 = tv_is_bool(t2_true) && t2_true->val != 0;
+                std::string s = tv_str(t2_res);
+                if (ok2) {
+                    if (s.rfind("OK:", 0) == 0) out = "{\"result\":" + jesc(s.c_str() + 3) + "}";
+                    else if (s.rfind("ERR:", 0) == 0) out = "{\"error\":" + jesc(s.c_str() + 4) + "}";
+                    else out = "{\"result\":" + jesc(s.c_str()) + "}";
+                } else {
+                    out = s.empty() ? "{\"error\":\"runtime error (non-string)\"}"
+                                    : "{\"error\":" + jesc(s.c_str()) + "}";
+                }
+            } else if (r2 == 1) {
+                // chunk returns nothing
+                out = "{\"result\":\"\"}";
+            } else {
+                out = "{\"error\":\"pcall2 r=" + std::to_string(r2) + "\"}";
+            }
         } else {
-            std::string r = read_top_string(L);
-            if (r.rfind("ERR:", 0) == 0) out = "{\"error\":" + jesc(r.c_str() + 4) + "}";
-            else if (r.rfind("OK:", 0) == 0) out = "{\"result\":" + jesc(r.c_str() + 3) + "}";
-            else out = "{\"result\":" + jesc(r.c_str()) + "}";
+            std::string s = tv_str(tv_chunk);
+            out = s.empty() ? "{\"error\":\"load failed (non-string)\"}"
+                            : "{\"error\":" + jesc(s.c_str()) + "}";
         }
+    } else {
+        out = "{\"error\":\"pcall1 r=" + std::to_string(r1) + "\"}";
     }
-    {
-        std::lock_guard<std::mutex> lk(g_result_mu);
-        g_result_id = job.id;
-        g_result = std::move(out);
+
+    set_top(L, ci_func ? (char*)ci_func + 16 : (char*)saved_top);
+
+    if (arg_buf && ci_func) {
+        memcpy((char*)ci_func + 16, arg_buf, arg_bytes);
+        set_top(L, (char*)ci_func + 16 + arg_bytes);
+        free(arg_buf);
     }
+
+    { std::lock_guard<std::mutex> lk(g_result_mu); g_result_id = job.id; g_result = std::move(out); }
     g_in_eval = false;
 }
 
-// ---- JSON / HTTP --------------------------------------------------------
+// ---- hooks ----
+
+static int hk_pcall(lua_State* L) {
+    lua_State* e = nullptr; g_L.compare_exchange_strong(e, L);
+    run_pending_eval(L);
+    return g_orig_pcall(L);
+}
+static int hk_type(lua_State* L) {
+    lua_State* e = nullptr; g_L.compare_exchange_strong(e, L);
+    run_pending_eval(L);
+    return g_orig_type(L);
+}
+static int hk_tostring(lua_State* L) {
+    lua_State* e = nullptr; g_L.compare_exchange_strong(e, L);
+    run_pending_eval(L);
+    return g_orig_tostring(L);
+}
+static int hk_load(lua_State* L) {
+    lua_State* e = nullptr; g_L.compare_exchange_strong(e, L);
+    run_pending_eval(L);
+    return g_orig_load(L);
+}
+
+// ---- HTTP ----
 
 static void ascii_lower(std::string& s) {
     for (size_t i = 0; i < s.size(); ++i)
@@ -374,9 +406,11 @@ static void reply(int fd, int code, const std::string& body) {
         "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     send(fd, r.data(), r.size(), 0);
 }
+static bool eval_ready() { return g_orig_pcall && g_orig_load; }
+
 static void handle_eval(int fd, const std::string& code) {
     std::lock_guard<std::mutex> rk(g_req_mu);
-    if (!eval_ready()) { reply(fd, 200, "{\"error\":\"no lua hook\"}"); return; }
+    if (!eval_ready()) { reply(fd, 200, "{\"error\":\"no pcall/load\"}"); return; }
     if (!g_L.load()) { reply(fd, 200, "{\"error\":\"no lua state yet\"}"); return; }
     uint64_t id = g_next_id.fetch_add(1);
     { std::lock_guard<std::mutex> lk(g_queue_mu); g_queue.push_back(Job{id, code}); g_pending.store(g_queue.size()); }
@@ -388,6 +422,10 @@ static void handle_eval(int fd, const std::string& code) {
         if (f) { reply(fd, 200, res); return; }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    { std::lock_guard<std::mutex> lk(g_queue_mu);
+      for (auto it = g_queue.begin(); it != g_queue.end(); ++it)
+          if (it->id == id) { g_queue.erase(it); break; }
+      g_pending.store(g_queue.size()); }
     reply(fd, 200, "{\"error\":\"eval timeout\"}");
 }
 static void handle_client(int cfd) {
@@ -422,9 +460,10 @@ static void handle_client(int cfd) {
     if (g && path == "/status") {
         char sb[512];
         snprintf(sb, sizeof sb,
-            "{\"luaState\":%s,\"evalReady\":%s,\"loadx\":\"%p\",\"pcallk\":\"%p\",\"luaB_pcall\":\"%p\"}",
+            "{\"luaState\":%s,\"evalReady\":%s,\"pcall\":\"%p\",\"type\":\"%p\","
+            "\"tostring\":\"%p\",\"load\":\"%p\"}",
             g_L.load() ? "true" : "false", eval_ready() ? "true" : "false",
-            (void*)orig_loadx, (void*)orig_pcallk, (void*)orig_luaB_pcall);
+            (void*)g_orig_pcall, (void*)g_orig_type, (void*)g_orig_tostring, (void*)g_orig_load);
         reply(cfd, 200, sb); close(cfd); return;
     }
     if (p && path == "/v1.0/lua") {
@@ -449,61 +488,15 @@ static void server_thread() {
     }
 }
 
-// ---- setup --------------------------------------------------------------
-
-static bool can_patch(void* addr) {
-    if (!addr) return false;
-    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
-    vm_size_t sz = (vm_size_t)getpagesize();
-    kern_return_t kr = vm_protect(mach_task_self(), page, sz, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return false;
-    vm_protect(mach_task_self(), page, sz, false, VM_PROT_READ | VM_PROT_EXECUTE);
-    return true;
-}
-
-static void install_hk(const char* nm, void* tg, void* rp, void** ori) {
-    if (!tg) { logline(std::string(nm) + " null target"); return; }
-    if (!can_patch(tg)) { logline(std::string(nm) + " not patchable"); return; }
-    if (DobbyHook(tg, rp, ori) != 0) { logline(std::string(nm) + " DobbyHook failed"); *ori = nullptr; }
-    else logline(std::string(nm) + " hooked");
-}
+// ---- setup ----
 
 static void try_setup() {
     init_main();
     if (!g_text_lo) return;
-
-    uintptr_t pcall_fn = 0;
-    uintptr_t pcall_field = find_reg_field("pcall", &pcall_fn);
-    if (!pcall_field) { logline("pcall not found in reg table"); return; }
-    g_pcall_field_addr = pcall_field;
-
-    uintptr_t load_fn = 0;
-    uintptr_t load_field = find_reg_field("load", &load_fn);
-    char buf[200];
-    snprintf(buf, sizeof buf, "reg pcall_fn=%lx load_fn=%lx",
-             (unsigned long)pcall_fn, (unsigned long)load_fn);
-    logline(buf);
-
-    // Find raw lua_pcallk by disassembling luaB_pcall
-    uintptr_t pcallk_addr = find_pcallk_in_luaB_pcall(pcall_fn);
-    snprintf(buf, sizeof buf, "disasm lua_pcallk=%lx", (unsigned long)pcallk_addr);
-    logline(buf);
-
-    // Find raw luaL_loadbufferx by disassembling luaB_load
-    uintptr_t loadx_addr = find_loadx_in_luaB_load(load_fn);
-    snprintf(buf, sizeof buf, "disasm luaL_loadbufferx=%lx", (unsigned long)loadx_addr);
-    logline(buf);
-
-    if (pcallk_addr && !orig_pcallk) {
-        install_hk("lua_pcallk", (void*)pcallk_addr, (void*)hk_pcallk, (void**)&orig_pcallk);
-        orig_luaB_pcall = (lua_CFunction_t)pcall_fn;
-    }
-    if (loadx_addr && !orig_loadx) {
-        install_hk("luaL_loadbufferx", (void*)loadx_addr, (void*)hk_loadx, (void**)&orig_loadx);
-        orig_luaB_load = (lua_CFunction_t)load_fn;
-    }
-
+    if (!g_orig_pcall)     patch_reg_field("pcall",     (void*)hk_pcall,     &g_orig_pcall);
+    if (!g_orig_type)      patch_reg_field("type",      (void*)hk_type,      &g_orig_type);
+    if (!g_orig_tostring)  patch_reg_field("tostring",  (void*)hk_tostring,  &g_orig_tostring);
+    if (!g_orig_load)      patch_reg_field("load",      (void*)hk_load,      &g_orig_load);
     if (eval_ready()) logline("eval ready");
 }
 
@@ -513,7 +506,7 @@ static void* init_thread(void*) {
     std::thread(server_thread).detach();
     for (int i = 0; i < 30; ++i) {
         if (!eval_ready()) try_setup();
-        if (eval_ready()) { logline("setup complete"); break; }
+        if (eval_ready()) break;
         sleep(1);
     }
     return nullptr;
